@@ -9,7 +9,7 @@ import { pushAnnotationUndo } from "../../ui/annotations.mjs";
 import { ic } from "../../ui/icons.mjs";
 import { containRect, drawStroke } from "../../ui/strokes.mjs";
 import { waitVideoFrameReady } from "./compare.mjs";
-import { pauseVideoSilently, reelLiveNote } from "./live-note.mjs";
+import { reelLiveNote } from "./live-note.mjs";
 
 let frameAnnSession = null;
 
@@ -243,7 +243,7 @@ export async function openReelFrameAnnotator() {
     return;
   }
   const returnFocus = document.activeElement;
-  pauseVideoSilently(v);
+  if (!v.paused) v.pause();
   const prevV = document.getElementById("reelPrevPlayer");
   if (prevV && !prevV.paused) prevV.pause();
 

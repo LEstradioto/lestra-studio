@@ -341,6 +341,9 @@ export function bindDesign(proj) {
   });
   document.getElementById("btnFsVoice")?.addEventListener("click", () => {
     const btn = document.getElementById("btnFsVoice");
+    const startProjId = proj.id;
+    const startBundleId = bundle.id;
+    const startItemId = item.id;
     startVoiceDictation(async (txt) => {
       if (!txt) return;
       const cur = item.comment ? `${item.comment}\n${txt}` : txt;
@@ -366,7 +369,15 @@ export function bindDesign(proj) {
         }
         throw err;
       }
-    }, btn);
+    }, btn, {
+      shouldStart: () => {
+        if (ui.mode !== "design") return false;
+        const liveProj = currentProject();
+        if (!liveProj || liveProj.id !== startProjId) return false;
+        const liveModel = designModel(liveProj);
+        return liveModel.bundle?.id === startBundleId && liveModel.item?.id === startItemId;
+      },
+    });
   });
   document.getElementById("btnAdjust")?.addEventListener("click", () => requestAdjustAndComment().catch((e) => toast(e.message)));
   document.getElementById("btnInfo")?.addEventListener("click", () => setDrawer(!ui.drawerOpen));
@@ -390,8 +401,20 @@ export function bindDesign(proj) {
       scheduleDesignCommentAutoSave(e.target.value);
     };
     commentTa.onblur = () => {
-      if (commentTa.dataset.preservingDom) return;
+      if (commentTa.dataset.preservingDom || commentTa.dataset.submittingEnter) return;
       flushDesignCommentAutoSave(proj, bundle, item);
+    };
+    commentTa.onkeydown = (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        flushDesignCommentAutoSave(proj, bundle, item, { explicitText: commentTa.value, returnStatus: true }).then((status) => {
+          if (status === "saved" || (status === "unchanged" && commentTa.value.trim())) toast(tr("saved"));
+        });
+        commentTa.dataset.submittingEnter = "1";
+        commentTa.blur();
+        delete commentTa.dataset.submittingEnter;
+      }
     };
   }
   document.getElementById("btnVoiceDesign")?.addEventListener("click", () => startDesignVoiceDictation());

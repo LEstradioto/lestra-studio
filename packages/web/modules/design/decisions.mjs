@@ -5,7 +5,7 @@ import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
 // Design decisions: comment autosave, approve/adjust/reject, undo of each, and voice dictation into the comment.
 /* ───────── Auto-save real-time + Undo (⌘Z) + sync de rascunhos locais ───────── */
 import {
-  STATUS_LABEL, announce, apiUrl, clearDraft, currentProject, getDraft, projPath, registerDraftBaseline, runtime,
+  STATUS_LABEL, announce, apiUrl, clearDraft, currentProject, getDraft, projPath, registerDraftBaseline, req, runtime,
   send, setDraft, syncDraftBadges, toast, ui,
 } from "../../core/context.mjs";
 import { pushUndo } from "../../core/undo.mjs";
@@ -40,8 +40,9 @@ export function pushDesignUndo(entry) {
   });
 }
 
-export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive = false, explicitText, recordUndo = true } = {}) {
-  if (!proj || !bundle || !item || item.isTechnicalPolish) return false;
+export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive = false, explicitText, recordUndo = true, returnStatus = false } = {}) {
+  const result = (status) => (returnStatus ? status : status === "saved");
+  if (!proj || !bundle || !item || item.isTechnicalPolish) return result("unchanged");
   const scopeKey = itemScopeKey(proj, bundle, item);
   const draftKey = `design:${scopeKey}`;
   clearTimeout(designAutoSaveTimers.get(scopeKey));
@@ -55,7 +56,7 @@ export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive
 
   if (text === prevComment && !hasPin) {
     clearDraft(draftKey);
-    return false;
+    return result("unchanged");
   }
 
   const seq = (designSaveSeq.get(scopeKey) || 0) + 1;
@@ -90,7 +91,7 @@ export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive
         cache: "no-store",
       }).catch(() => {});
     } catch {}
-    return true;
+    return result("saved");
   }
 
   try {
@@ -126,10 +127,10 @@ export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive
         setDesignSaveIndicator("saved", tr("saved"));
       }
     }
-    return true;
+    return result("saved");
   } catch (err) {
     setDesignSaveIndicator("err", tr("offlineSavedLocally"));
-    return false;
+    return result("error");
   }
 }
 
@@ -343,7 +344,10 @@ export async function syncPendingDesignDraftsToServer() {
   }
 }
 
-export async function decide(status, { advance = false, comment, focusComment = false, preserveDraft = false, quiet = false } = {}) {
+export async function decide(status, {
+  advance = false, comment, focusComment = false, preserveDraft = false, quiet = false,
+  expectedDecision, omitComment = false, preservePendingPin = false, silentConflict = false,
+} = {}) {
   if (ui.mode !== "design") return;
   const proj = currentProject();
   const m = designModel(proj);
@@ -386,9 +390,10 @@ export async function decide(status, { advance = false, comment, focusComment = 
     status = "pending";
     advance = false;
   }
-  const payload = { itemId: item.id, status, comment: text };
+  const payload = omitComment ? { itemId: item.id, status } : { itemId: item.id, status, comment: text };
   if (item.pairHash) payload.expectedPairHash = item.pairHash;
   if (item.round !== undefined && item.round !== null) payload.expectedRound = item.round;
+  if (expectedDecision !== undefined) payload.expectedDecision = expectedDecision;
   if (arena?.noneChosen && status !== "rejected") {
     payload.arena = { noneChosen: false };
   }
@@ -479,6 +484,10 @@ export async function decide(status, { advance = false, comment, focusComment = 
   } catch (err) {
     ui.pinnedInFilter.design = prevPin;
     if (err?.status === 409) {
+      if (silentConflict) {
+        await refreshState(null, { force: !ui.recording });
+        return;
+      }
       const conflictMsg = err?.code === "INVALID_CAPTURE"
         ? tr("invalidCaptureBeforeApproval")
         : err?.code === "STALE_ITEM"
@@ -508,12 +517,12 @@ export async function decide(status, { advance = false, comment, focusComment = 
     ui.pinnedInFilter.design = null;
   }
   pushDesignUndo(undoEntry);
-  if (ui.pendingPin && text.trim()) {
+  if (!preservePendingPin && ui.pendingPin && text.trim()) {
     await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
   }
   if (!preserveDraft) clearDraft(draftKey);
   if (advance) resetItemState();
-  else ui.pendingPin = null;
+  else if (!preservePendingPin) ui.pendingPin = null;
 
   let msg = STATUS_LABEL[status] || status;
   if (status === "approved" && approvedLabel) {
@@ -654,8 +663,19 @@ export async function decideNone() {
   });
 }
 
+function findDesignTarget(state, projId, bundleId, itemId) {
+  const proj = (state?.projects || []).find((p) => p.id === projId) || null;
+  const bundle = (proj?.bundles || []).find((b) => b.id === bundleId) || null;
+  const item = (bundle?.items || []).find((i) => i.id === itemId) || null;
+  return { proj, bundle, item };
+}
+
 export function startDesignVoiceDictation() {
   if (ui.mode !== "design") return;
+  if (ui.rec?.active || ui.rec?.starting) {
+    toast(tr("voiceRecordingAlreadyInProgress"));
+    return;
+  }
   if (ui.recording && ui.recognition) {
     ui.recognition.stop();
     return;
@@ -663,19 +683,44 @@ export function startDesignVoiceDictation() {
   const proj = currentProject();
   const { bundle, item } = designModel(proj);
   if (!bundle || !item || item.isTechnicalPolish) return;
+  const startProjId = proj.id;
+  const startBundleId = bundle.id;
+  const startItemId = item.id;
   const scopeKey = itemScopeKey(proj, bundle, item);
   const designDraftKey = `design:${scopeKey}`;
+  let adjustPromise = null;
   setDrawer(true, false);
   const drawerBtn = document.getElementById("btnDictateDesignNote");
   const dockBtn = document.getElementById("btnVoiceDesign");
   startVoiceDictation(async (txt) => {
     const clean = String(txt || "").trim();
     if (!clean) return;
+    if (adjustPromise) {
+      try { await adjustPromise; } catch {}
+    }
+    const freshState = await req("/api/state").catch(() => null);
+    const latestState = freshState || ui.pendingState || ui.state;
+    const found = findDesignTarget(latestState, startProjId, startBundleId, startItemId);
+    const targetProj = found.proj || currentProject() || proj;
+    const targetBundle = found.bundle || bundle;
+    const targetItem = found.item || item;
     const ta = document.getElementById("designComment");
-    const curVal = ta && ta.dataset.itemKey === scopeKey ? ta.value : (getDraft(designDraftKey) ?? item.comment ?? "");
-    const nextVal = [curVal.trim(), clean].filter(Boolean).join(" ");
-    setDraft(designDraftKey, nextVal, item.comment ?? "");
-    if (ta && ta.dataset.itemKey === scopeKey) {
+    const taMatches = Boolean(ta && ta.dataset.itemKey === scopeKey);
+    const localEdited = Boolean(taMatches && ta.dataset.editedSinceFocus === "1");
+    const focusBaseline = taMatches ? (ta.dataset.focusBaseline ?? "") : (item.comment ?? "");
+    const localVal = taMatches ? ta.value : (getDraft(designDraftKey) ?? "");
+    const serverComment = String(targetItem?.comment ?? "");
+    let baseVal;
+    if (!localEdited) {
+      baseVal = serverComment.trim() || localVal.trim();
+    } else if (serverComment.trim() && serverComment.trim() !== focusBaseline.trim() && !localVal.includes(serverComment.trim())) {
+      baseVal = `${serverComment.trim()} ${localVal.trim()}`.trim();
+    } else {
+      baseVal = localVal.trim();
+    }
+    const nextVal = [baseVal, clean].filter(Boolean).join(" ");
+    setDraft(designDraftKey, nextVal, serverComment);
+    if (taMatches) {
       ta.value = nextVal;
       ta.dataset.focusBaseline = nextVal;
       ta.dataset.editedSinceFocus = "0";
@@ -690,8 +735,39 @@ export function startDesignVoiceDictation() {
       clearTimeout(stEl._t);
       stEl._t = setTimeout(() => { if (document.contains(stEl)) stEl.hidden = true; }, 3500);
     }
-    await flushDesignCommentAutoSave(proj, bundle, item, { explicitText: nextVal });
-    toast(tr("transcriptSavedInTheNote"));
-    announce(tr("transcriptSavedInTheNote"), { immediate: true });
-  }, drawerBtn || dockBtn, { mirrorBtns: drawerBtn && dockBtn ? [dockBtn] : [] });
+    const saveStatus = await flushDesignCommentAutoSave(targetProj, targetBundle, targetItem, { explicitText: nextVal, returnStatus: true });
+    if (saveStatus !== "error") {
+      if (ui.state && !ui.recording) applyState(ui.state, { force: true });
+      toast(tr("transcriptSavedInTheNote"));
+      announce(tr("transcriptSavedInTheNote"), { immediate: true });
+    }
+  }, drawerBtn || dockBtn, {
+    mirrorBtns: drawerBtn && dockBtn ? [dockBtn] : [],
+    shouldStart: () => {
+      if (ui.mode !== "design") return false;
+      const liveProj = currentProject();
+      if (!liveProj || liveProj.id !== startProjId) return false;
+      const liveModel = designModel(liveProj);
+      return liveModel.bundle?.id === startBundleId && liveModel.item?.id === startItemId;
+    },
+    onRecordingStarted: () => {
+      if (ui.mode !== "design") return;
+      const liveProj = currentProject();
+      if (!liveProj || liveProj.id !== startProjId) return;
+      const liveModel = designModel(liveProj);
+      if (liveModel.bundle?.id !== startBundleId || liveModel.item?.id !== startItemId) return;
+      const latestItem = findDesignTarget(ui.pendingState || ui.state, startProjId, startBundleId, startItemId).item || liveModel.item;
+      if ((latestItem?.decision || "pending") !== "pending") return;
+      adjustPromise = decide("needs_changes", {
+        advance: false,
+        focusComment: false,
+        preserveDraft: true,
+        quiet: true,
+        expectedDecision: "pending",
+        omitComment: true,
+        preservePendingPin: true,
+        silentConflict: true,
+      }).catch((err) => toast(err.message));
+    },
+  });
 }

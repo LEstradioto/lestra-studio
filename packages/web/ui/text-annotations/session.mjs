@@ -11,7 +11,7 @@ import { renderOverlay } from "./overlay.mjs";
 import { applyActiveReframe, chooseClarifyOption, requestReframe, selectReframeVariant } from "./reframe.mjs";
 
 export class TextAnnotationSession {
-  constructor({ rootEl, layerEl, proj, targetType, targetId, rawBody = "", annotations, sourceMeta = {} }) {
+  constructor({ rootEl, layerEl, proj, targetType, targetId, rawBody = "", annotations, sourceMeta = {}, onStartVoice = null }) {
     this.rootEl = rootEl;
     this.layerEl = layerEl;
     this.proj = proj;
@@ -20,6 +20,7 @@ export class TextAnnotationSession {
     this.rawBody = rawBody;
     this.annotations = annotations;
     this.sourceMeta = sourceMeta;
+    this.onStartVoice = onStartVoice;
     this.wrapEl = this.layerEl.parentElement;
     this.baseHtml = this.rootEl.innerHTML;
     this.previewMounted = false;
@@ -35,6 +36,10 @@ export class TextAnnotationSession {
     this.recElapsed = 0;
     this.selTimer = null;
     this.vaLive = { annId: null, created: false, lastSavedText: "", dirty: false, seq: 0, timer: null };
+    this.vaSaveChains = new Map();
+    this.vaCreatedIds = new Set();
+    this.vaSavedTextById = new Map();
+    this.vaQueuedTextById = new Map();
     this.hoverMoveTimer = null;
     // Handlers passed by reference keep one identity, so they can be removed again.
     this.flushVaTextNote = this.flushVaTextNote.bind(this);
@@ -59,106 +64,215 @@ export class TextAnnotationSession {
     el.textContent = label || "";
   }
 
-  async persistVaTextNote(rawText, { keepalive = false } = {}) {
+  async persistVaTextNote(rawText, { keepalive = false, forceApply = false } = {}) {
     if (!this.draft?.quote) return;
     const text = String(rawText ?? "").trim();
-    const vaKey = `va:${this.proj.id}::${this.targetType}::${this.targetId}::${this.draft.quote.exact.slice(0, 60)}`;
+    const quote = this.draft.quote;
+    const vaKey = `va:${this.proj.id}::${this.targetType}::${this.targetId}::${quote.exact.slice(0, 60)}`;
     if (!this.vaLive.annId && !text) return;
     if (!this.vaLive.annId) this.vaLive.annId = makeClientAnnId();
     const annId = this.vaLive.annId;
-    const wasCreated = this.vaLive.created;
-    const prevText = this.vaLive.lastSavedText;
+    const snapshotCreated = this.vaLive.created || this.vaCreatedIds.has(annId);
+    const snapshotPrevText = this.vaSavedTextById.has(annId) ? this.vaSavedTextById.get(annId) : this.vaLive.lastSavedText;
+    const hasPendingChain = this.vaSaveChains.has(annId);
 
     if (!text) {
-      if (!wasCreated) {
+      if (!snapshotCreated && !hasPendingChain) {
         this.vaLive.dirty = false;
         this.setVaNoteSaveState("", tr("autoSaveActive"));
         return;
+      }
+      if (!keepalive && hasPendingChain && this.vaQueuedTextById.get(annId) === "") {
+        return this.vaSaveChains.get(annId);
       }
       const seq = ++this.vaLive.seq;
       this.setVaNoteSaveState("saving", tr("removing"));
       if (keepalive) {
         req(projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`), { method: "DELETE", keepalive: true }).catch(() => {});
+        this.vaCreatedIds.delete(annId);
+        this.vaSavedTextById.delete(annId);
+        this.vaQueuedTextById.delete(annId);
         this.resetVaLive();
         clearDraft(vaKey);
         return;
       }
-      try {
-        const res = await req(projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`), { method: "DELETE" });
-        if (seq !== this.vaLive.seq) return;
-        pushAnnotationUndo(ui.mode, this.proj.id, { kind: "delete", ann: { id: annId, targetType: this.targetType, targetId: this.targetId, text: prevText, source: "text", quote: this.draft.quote } });
-        this.resetVaLive();
-        clearDraft(vaKey);
-        this.setVaNoteSaveState("saved", tr("noteRemoved"));
-        if (res?.state) applyState(res.state, { force: true });
-      } catch (err) {
-        this.setVaNoteSaveState("err", err.message || tr("couldNotRemove"));
-      }
-      return;
+      const runDelete = async () => {
+        const actuallyCreated = this.vaCreatedIds.has(annId) || (this.vaLive.annId === annId && this.vaLive.created);
+        if (!actuallyCreated) {
+          if (this.vaLive.annId === annId && seq === this.vaLive.seq) {
+            this.vaLive.dirty = false;
+            this.setVaNoteSaveState("", tr("autoSaveActive"));
+          }
+          return;
+        }
+        try {
+          const prevSavedText = this.vaSavedTextById.has(annId) ? this.vaSavedTextById.get(annId) : snapshotPrevText;
+          const res = await req(projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`), { method: "DELETE" });
+          this.vaCreatedIds.delete(annId);
+          this.vaSavedTextById.delete(annId);
+          if (this.vaLive.annId === annId) {
+            this.vaLive.created = false;
+            this.vaLive.lastSavedText = "";
+          }
+          if (seq !== this.vaLive.seq && this.vaLive.annId === annId) return;
+          pushAnnotationUndo(ui.mode, this.proj.id, {
+            kind: "delete",
+            ann: { id: annId, targetType: this.targetType, targetId: this.targetId, text: prevSavedText, source: "text", quote },
+          }, {
+            onUndone: () => {
+              this.vaCreatedIds.add(annId);
+              this.vaSavedTextById.set(annId, prevSavedText);
+            },
+          });
+          if (this.vaLive.annId === annId) this.resetVaLive();
+          clearDraft(vaKey);
+          this.setVaNoteSaveState("saved", tr("noteRemoved"));
+          if (res?.state) applyState(res.state, { force: !ui.recording && this.recState !== "recording" });
+        } catch (err) {
+          this.setVaNoteSaveState("err", err.message || tr("couldNotRemove"));
+        }
+      };
+      this.vaQueuedTextById.set(annId, "");
+      const prev = this.vaSaveChains.get(annId) || Promise.resolve();
+      const next = prev.catch(() => {}).then(runDelete).finally(() => {
+        if (this.vaSaveChains.get(annId) === next) {
+          this.vaSaveChains.delete(annId);
+          this.vaQueuedTextById.delete(annId);
+        }
+      });
+      this.vaSaveChains.set(annId, next);
+      return next;
     }
 
-    if (wasCreated && text === prevText) {
+    if (snapshotCreated && text === snapshotPrevText && !hasPendingChain) {
       this.vaLive.dirty = false;
       this.setVaNoteSaveState("saved", tr("saved"));
       return;
     }
 
+    if (!keepalive && hasPendingChain && this.vaQueuedTextById.get(annId) === text) {
+      return this.vaSaveChains.get(annId);
+    }
+
     const seq = ++this.vaLive.seq;
     this.setVaNoteSaveState("saving", tr("saving"));
-    const isCreate = !wasCreated;
-    const endpoint = isCreate ? projPath(this.proj, "/annotations") : projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`);
-    const method = isCreate ? "POST" : "PATCH";
-    const body = isCreate ? { id: annId, targetType: this.targetType, targetId: this.targetId, text, source: "text", quote: this.draft.quote } : { text };
     if (keepalive) {
+      const isCreate = !snapshotCreated;
+      const endpoint = isCreate ? projPath(this.proj, "/annotations") : projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`);
+      const method = isCreate ? "POST" : "PATCH";
+      const body = isCreate ? { id: annId, targetType: this.targetType, targetId: this.targetId, text, source: "text", quote } : { text };
       try {
         fetch(apiUrl(endpoint), { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), keepalive: true });
         this.vaLive.created = true;
         this.vaLive.lastSavedText = text;
         this.vaLive.dirty = false;
+        this.vaCreatedIds.add(annId);
+        this.vaSavedTextById.set(annId, text);
         clearDraft(vaKey);
       } catch {}
       return;
     }
-    try {
-      if (isCreate && ui.mode === "texts") {
-        ui.pinnedInFilter.texts = { projId: this.proj.id, key: `${this.targetType === "reel" ? "reel" : "text"}:${this.targetId}` };
-      }
-      const res = await send(endpoint, method, body);
-      const isSameVa = this.vaLive.annId === annId;
-      if (isCreate) {
-        pushAnnotationUndo(ui.mode, this.proj.id, { kind: "create", annId });
-      } else if (prevText && prevText !== text) {
-        pushAnnotationUndo(ui.mode, this.proj.id, { kind: "edit", annId, prevText });
-      }
-      if (isSameVa) {
-        this.vaLive.created = true;
-        this.vaLive.lastSavedText = text;
-        const curTa = document.getElementById("vaTextNote");
-        const stillMatches = !curTa || curTa.value.trim() === text;
-        this.vaLive.dirty = !stillMatches;
-        registerDraftBaseline(vaKey, text);
-        if (stillMatches) {
-          clearDraft(vaKey);
-          if (seq === this.vaLive.seq) this.setVaNoteSaveState("saved", tr("saved"));
+
+    const runSave = async () => {
+      const wasCreated = this.vaCreatedIds.has(annId) || (this.vaLive.annId === annId && this.vaLive.created);
+      const prevText = this.vaSavedTextById.has(annId) ? this.vaSavedTextById.get(annId) : "";
+      if (wasCreated && text === prevText) {
+        if (this.vaLive.annId === annId) {
+          this.vaLive.dirty = false;
+          this.setVaNoteSaveState("saved", tr("saved"));
         }
-      } else if (getDraft(vaKey)?.trim() === text) {
-        clearDraft(vaKey);
+        return;
       }
-      // Keep popover open while typing; sync full state silently on close/flush
-      if (res?.state) { ui.state = res.state; runtime.lastAppliedRevision = res.state.revision || ""; }
-    } catch (err) {
-      if (this.vaLive.annId === annId) this.setVaNoteSaveState("err", err.message || tr("couldNotSave"));
-    }
+      const isCreate = !wasCreated;
+      const endpoint = isCreate ? projPath(this.proj, "/annotations") : projPath(this.proj, `/annotations/${encodeURIComponent(annId)}`);
+      const method = isCreate ? "POST" : "PATCH";
+      const body = isCreate ? { id: annId, targetType: this.targetType, targetId: this.targetId, text, source: "text", quote } : { text };
+      try {
+        if (isCreate && ui.mode === "texts") {
+          ui.pinnedInFilter.texts = { projId: this.proj.id, key: `${this.targetType === "reel" ? "reel" : "text"}:${this.targetId}` };
+        }
+        const res = await send(endpoint, method, body);
+        this.vaCreatedIds.add(annId);
+        this.vaSavedTextById.set(annId, text);
+        const isSameVa = this.vaLive.annId === annId;
+        if (isCreate) {
+          pushAnnotationUndo(ui.mode, this.proj.id, { kind: "create", annId }, {
+            onUndone: () => {
+              this.vaCreatedIds.delete(annId);
+              this.vaSavedTextById.delete(annId);
+              this.vaQueuedTextById.delete(annId);
+              if (this.vaLive.annId === annId) this.resetVaLive();
+            },
+          });
+        } else if (prevText && prevText !== text) {
+          pushAnnotationUndo(ui.mode, this.proj.id, { kind: "edit", annId, prevText }, {
+            onUndone: () => {
+              this.vaCreatedIds.add(annId);
+              this.vaSavedTextById.set(annId, prevText);
+              if (this.vaLive.annId === annId) {
+                this.vaLive.created = true;
+                this.vaLive.lastSavedText = prevText;
+                this.vaLive.dirty = false;
+              }
+            },
+          });
+        }
+        if (isSameVa) {
+          this.vaLive.created = true;
+          this.vaLive.lastSavedText = text;
+          const curTa = document.getElementById("vaTextNote");
+          const stillMatches = !curTa || curTa.value.trim() === text;
+          this.vaLive.dirty = !stillMatches;
+          registerDraftBaseline(vaKey, text);
+          if (stillMatches) {
+            clearDraft(vaKey);
+            if (seq === this.vaLive.seq) this.setVaNoteSaveState("saved", tr("saved"));
+          }
+        } else if (getDraft(vaKey)?.trim() === text) {
+          clearDraft(vaKey);
+        }
+        // Keep popover open while typing and never interrupt an active recording; sync full state immediately when finalized.
+        if (res?.state) {
+          const recordingNow = Boolean(ui.recording || this.recState === "recording");
+          if ((forceApply || !this.draft) && !recordingNow) {
+            applyState(res.state, { force: true });
+          } else {
+            ui.state = res.state;
+            if (forceApply || !this.draft) ui.pendingState = res.state;
+            else runtime.lastAppliedRevision = res.state.revision || "";
+          }
+        }
+      } catch (err) {
+        if (this.vaLive.annId === annId) {
+          this.setVaNoteSaveState("err", err.message || tr("couldNotSave"));
+        }
+        if (forceApply || !this.draft) {
+          toast(err.message || tr("couldNotSave"));
+        }
+      }
+    };
+    this.vaQueuedTextById.set(annId, text);
+    const prev = this.vaSaveChains.get(annId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(runSave).finally(() => {
+      if (this.vaSaveChains.get(annId) === next) {
+        this.vaSaveChains.delete(annId);
+        this.vaQueuedTextById.delete(annId);
+      }
+    });
+    this.vaSaveChains.set(annId, next);
+    return next;
   }
 
-  flushVaTextNote({ keepalive = false } = {}) {
+  flushVaTextNote({ keepalive = false, forceApply = false } = {}) {
     clearTimeout(this.vaLive.timer);
     this.vaLive.timer = null;
     const el = document.getElementById("vaTextNote");
-    if (!this.draft || this.recState !== "text" || !el) return;
+    if (!this.draft || this.recState !== "text" || !el) return false;
     if (this.vaLive.dirty || (el.value.trim() && !this.vaLive.created)) {
-      this.persistVaTextNote(el.value, { keepalive });
+      this.persistVaTextNote(el.value, { keepalive, forceApply });
+      return true;
     }
+    return false;
   }
 
   isBlockMode() {
@@ -321,7 +435,7 @@ export class TextAnnotationSession {
 
   closeDraftAndRestore() {
     const hadCreatedNote = this.vaLive.created;
-    this.flushVaTextNote();
+    const flushed = this.flushVaTextNote({ forceApply: true });
     this.resetVaLive();
     this.stopRecCleanup();
     this.restoreBaseDom();
@@ -332,8 +446,10 @@ export class TextAnnotationSession {
     ui.reframing = false;
     ui.vaNoteEditing = false;
     this.renderOverlay();
-    if (ui.pendingState) flushPendingStateAfterVoice();
-    else if (hadCreatedNote) renderAll();
+    if (!flushed) {
+      if (ui.pendingState) flushPendingStateAfterVoice();
+      else if (hadCreatedNote) renderAll();
+    }
   }
 
   captureSelection() {
@@ -613,6 +729,13 @@ export class TextAnnotationSession {
           return true;
         }
         if (!this.draft) { toast(tr("selectSentenceForVoice")); return false; }
+        if (this.recState === "text") {
+          this.flushVaTextNote({ forceApply: true });
+          this.resetVaLive();
+          this.recState = "idle";
+          ui.vaNoteEditing = false;
+          this.renderOverlay();
+        }
         document.getElementById("vaStartRec")?.click();
         return true;
       },

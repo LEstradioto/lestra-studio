@@ -1,4 +1,4 @@
-import { applyTheme } from "./appearance.mjs";
+import { applyDecisionFrame, applyTheme } from "./appearance.mjs";
 import { applyState, renderAll } from "../core/runtime.mjs";
 import { bucketOf } from "../core/buckets.mjs";
 import { textItemsForProject } from "../modules/texts/model.mjs";
@@ -20,9 +20,11 @@ import { selectBundle, toggleFullscreen } from "../modules/design/navigation.mjs
 import { resetItemState } from "../modules/design/stage.mjs";
 import { openReelFrameAnnotator } from "../modules/reels/frame-annotator.mjs";
 import {
-  finalizeReelLiveNote, flushActiveVaTextNoteAutoSave, openReelLiveNoteTimePin, startReelVoiceDictation,
+  finalizeReelLiveNote, flushActiveVaTextNoteAutoSave, openReelLiveNoteTimePin,
 } from "../modules/reels/live-note.mjs";
-import { openReelLiveNoteForAdjust, decideReel, toggleReelPlay } from "../modules/reels/playback.mjs";
+import {
+  openReelLiveNoteForAdjust, decideReel, startReelVoiceDictationWithAdjust, toggleReelPlay,
+} from "../modules/reels/playback.mjs";
 import { decideText } from "../modules/texts/view.mjs";
 import { activeWorkCountsForProject, isStripOpenOrPinned, toggleModeStrip } from "../ui/filmstrip.mjs";
 import { openHistoryModal } from "../ui/history.mjs";
@@ -215,6 +217,17 @@ function buildCommandItems(tab = cmdTab) {
       keys: tr("theme"),
       searchText: "tema dark light claro escuro cor",
       run: () => applyTheme(document.documentElement.dataset.theme === "light" ? "dark" : "light"),
+    },
+    {
+      id: "act-decision-frame",
+      group: tr("system"),
+      label: tr("toggleDecisionHighlightTo", { value: ui.decisionFrame ? tr("turnOff") : tr("turnOn") }),
+      keys: ui.decisionFrame ? tr("on") : tr("off"),
+      searchText: "borda destaque decisao status frame highlight border stage",
+      run: () => {
+        applyDecisionFrame(!ui.decisionFrame);
+        toast(ui.decisionFrame ? tr("decisionHighlightEnabled") : tr("decisionHighlightDisabled"));
+      },
     }
   );
   if (proj) {
@@ -295,7 +308,7 @@ function buildCommandItems(tab = cmdTab) {
       { id: "vp-bands", group: "Design", label: ui.bands ? tr("disableBandAlignment") : tr("enableBandAlignment"), keys: "B", run: () => getInspector()?.toggleBands?.() },
       { id: "act-approve", group: tr("decision"), label: tr("approveCurrentVariantAndAdvance"), keys: "A", run: () => decide("approved", { advance: true }) },
       { id: "act-adjust", group: tr("decision"), label: tr("markForChangesAndOpenNote"), keys: "C", run: () => requestAdjustAndComment() },
-      { id: "act-voice", group: tr("decision"), label: ui.recording ? tr("stopVoiceRecordingAndTranscribe") : tr("recordAVoiceNote"), keys: "G · ⌘⇧M", searchText: "voz gravar microfone audio ditar transcrever stt", run: () => startDesignVoiceDictation() },
+      { id: "act-voice", group: tr("decision"), label: ui.recording ? tr("stopVoiceRecordingAndTranscribe") : tr("recordAVoiceNote"), keys: "G · ⌥G · ⌘⇧M", searchText: "voz gravar microfone audio ditar transcrever stt", run: () => startDesignVoiceDictation() },
       { id: "act-pin", group: tr("decision"), label: tr("addASpatialPinComment"), keys: "Shift+C", run: () => setPinMode(!ui.pinMode) },
       { id: "act-reject", group: tr("decision"), label: tr("rejectItem"), keys: "R", run: () => decide("rejected") },
       { id: "act-pending", group: tr("decision"), label: tr("returnToPending"), keys: "U", run: () => decide("pending") },
@@ -306,11 +319,11 @@ function buildCommandItems(tab = cmdTab) {
   if (proj && ui.mode === "reels" && (proj.reels?.length || 0) > 0) {
     cmds.push(
       { id: "reel-play", group: tr("video"), label: tr("playPauseVideo"), keys: tr("space"), searchText: "video vídeo reel play pause", run: () => toggleReelPlay() },
-      { id: "reel-voice", group: tr("video"), label: ui.recording ? tr("stopVoiceRecordingAndSave") : tr("pauseAndRecordATimestampedVoiceNote"), keys: "G · ⌘⇧M", searchText: "voz gravar microfone audio ditar transcrever stt video vídeo reel", run: () => startReelVoiceDictation() },
+      { id: "reel-voice", group: tr("video"), label: ui.recording ? tr("stopVoiceRecordingAndSave") : tr("pauseAndRecordATimestampedVoiceNote"), keys: "G · ⌥G · ⌘⇧M", searchText: "voz gravar microfone audio ditar transcrever stt video vídeo reel", run: () => startReelVoiceDictationWithAdjust() },
       { id: "reel-approve", group: tr("video"), label: tr("approveDraft"), keys: "A", searchText: "video vídeo reel aprovar", run: () => decideReel("approved_draft") },
       { id: "reel-final", group: tr("video"), label: tr("releaseFinalHdAfterApproval"), keys: "Shift+A", searchText: "video vídeo reel final hd", run: () => decideReel("ready_for_final") },
       { id: "reel-adjust", group: tr("video"), label: tr("pauseRequestChangesAndOpenLiveNote"), keys: "C", searchText: "video vídeo reel ajustar nota", run: () => openReelLiveNoteForAdjust() },
-      { id: "reel-pin", group: tr("video"), label: tr("addATimestampedNoteWithoutChangingStatus"), keys: "Shift+C", searchText: "video vídeo reel tempo pino", run: () => openReelLiveNoteTimePin() },
+      { id: "reel-pin", group: tr("video"), label: tr("addATimestampedNoteWithoutChangingStatus"), keys: "Enter · Shift+C", searchText: "video vídeo reel tempo pino enter", run: () => openReelLiveNoteTimePin() },
       { id: "reel-annotate-frame", group: tr("video"), label: tr("annotateThePausedVideoFrame"), keys: "Frame", searchText: "anotar frame desenhar seta caneta retangulo imagem video vídeo reel", run: () => openReelFrameAnnotator() },
       { id: "reel-discard", group: tr("video"), label: tr("discardVideoZToUndo"), keys: "R", searchText: "video vídeo reel descartar", run: () => decideReel("discarded") },
       { id: "reel-undo", group: tr("video"), label: tr("undoLastActionNote"), keys: "⌘Z", searchText: "video vídeo reel desfazer", run: () => undoLast("reels") }
@@ -471,7 +484,7 @@ function renderCheatsheet() {
     <div class="cheat-wf-grid">
       <div class="cheat-wf">
         <strong>${tr("videosPauseNote")}</strong>
-        <span><kbd>${tr("space")}</kbd> ${tr("pausesAndOpensANoteAt")} <code>@MM:SS</code> ${tr("type")} <kbd>Esc</kbd> ${tr("returnsToTheVideo")} <kbd>${tr("space")}</kbd> ${tr("resumesPlayback")}</span>
+        <span><kbd>${tr("space")}</kbd> ${tr("playsAndPausesVideo")} <kbd>Enter</kbd> ${tr("pausesAndOpensANoteAt")} <code>@MM:SS</code> ${tr("type")} <kbd>Esc</kbd> ${tr("returnsToTheVideo")} <kbd>${tr("space")}</kbd> ${tr("resumesPlayback")}</span>
       </div>
       <div class="cheat-wf">
         <strong>${tr("voiceRecordingGlobal")}</strong>

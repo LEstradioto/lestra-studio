@@ -205,8 +205,69 @@ function bindTranscriptToggle(scopeEl, recId) {
   };
 }
 
+function ensureSeekableMedia(mediaEl) {
+  if (!mediaEl || mediaEl._seekFixBound) return;
+  mediaEl._seekFixBound = true;
+  let probing = false;
+  let done = false;
+  const fixInfinityDuration = () => {
+    if (done || probing || !mediaEl.isConnected || !mediaEl.paused) return;
+    if (mediaEl.duration !== Infinity) {
+      if (Number.isFinite(mediaEl.duration) && mediaEl.duration > 0) done = true;
+      return;
+    }
+    probing = true;
+    const wasMuted = mediaEl.muted;
+    const rawRestore = Number(mediaEl.dataset.restoreTime);
+    const savedTime = Number.isFinite(rawRestore) && rawRestore > 0
+      ? rawRestore
+      : (Number.isFinite(mediaEl.currentTime) && mediaEl.currentTime > 0 ? mediaEl.currentTime : 0);
+    let fallbackTimer = null;
+    const cleanup = () => {
+      clearTimeout(fallbackTimer);
+      mediaEl.removeEventListener("durationchange", onResolved);
+      mediaEl.removeEventListener("timeupdate", onResolved);
+      mediaEl.removeEventListener("seeked", onResolved);
+      mediaEl.removeEventListener("play", onUserPlay);
+      mediaEl.muted = wasMuted;
+      probing = false;
+    };
+    const snapBack = () => {
+      done = true;
+      cleanup();
+      const shouldPlay = mediaEl.dataset.restorePlay === "1";
+      delete mediaEl.dataset.restoreTime;
+      delete mediaEl.dataset.restorePlay;
+      const dur = Number.isFinite(mediaEl.duration) && mediaEl.duration > 0 ? mediaEl.duration : 0;
+      const target = savedTime > 0 ? (dur > 0 ? Math.min(savedTime, dur) : savedTime) : 0;
+      try { mediaEl.currentTime = target; } catch {}
+      if (shouldPlay) mediaEl.play().catch(() => {});
+    };
+    const onResolved = () => {
+      if (Number.isFinite(mediaEl.duration) && mediaEl.duration > 0) snapBack();
+    };
+    const onUserPlay = () => { cleanup(); };
+    mediaEl.addEventListener("durationchange", onResolved);
+    mediaEl.addEventListener("timeupdate", onResolved);
+    mediaEl.addEventListener("seeked", onResolved);
+    mediaEl.addEventListener("play", onUserPlay, { once: true });
+    mediaEl.muted = true;
+    try {
+      mediaEl.currentTime = 1e7;
+    } catch {
+      cleanup();
+      return;
+    }
+    fallbackTimer = setTimeout(() => { if (probing) snapBack(); }, 3500);
+  };
+  if (mediaEl.readyState >= 1) fixInfinityDuration();
+  mediaEl.addEventListener("loadedmetadata", fixInfinityDuration);
+}
+
 export function hydrateRecordingCards(proj, rootEl = document.getElementById("main")) {
   if (!proj || !rootEl) return;
+
+  rootEl.querySelectorAll("video.rec-player, audio.rec-audio").forEach(ensureSeekableMedia);
 
   // Bind Resolve / Delete / Transcript toggle / Retry actions
   rootEl.querySelectorAll("[data-rec-resolve]").forEach((btn) => {
@@ -253,9 +314,22 @@ export function hydrateRecordingCards(proj, rootEl = document.getElementById("ma
     };
   });
   rootEl.querySelectorAll("[data-rec-drop-temp]").forEach((btn) => {
-    btn.onclick = (e) => {
+    btn.onclick = async (e) => {
       e.stopPropagation();
-      ui.rec.uploading = ui.rec.uploading.filter((x) => x.tempId !== btn.dataset.recDropTemp);
+      const tempId = btn.dataset.recDropTemp;
+      const target = ui.rec.uploading.find((x) => x.tempId === tempId);
+      if (!target || btn.disabled) return;
+      if (target.discardFn) {
+        btn.disabled = true;
+        try {
+          await target.discardFn();
+        } catch (err) {
+          btn.disabled = false;
+          toast(err?.message || tr("couldNotDeleteRecording"));
+          return;
+        }
+      }
+      ui.rec.uploading = ui.rec.uploading.filter((x) => x.tempId !== tempId);
       renderAll();
       flushPendingStateAfterVoice();
     };

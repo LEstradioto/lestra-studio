@@ -176,6 +176,11 @@ test("web keymap.mjs: global keys, mode and project zapping, recording, and HQ/R
   assert.deepEqual(resolve({ key: "A", code: "KeyA", shiftKey: true }, { mode: "reels" }), { action: "promote-final", status: "ready_for_final", preventDefault: true });
   assert.equal(resolve({ key: "c", code: "KeyC" }, { mode: "reels" })?.action, "comment");
   assert.equal(resolve({ key: "C", code: "KeyC", shiftKey: true }, { mode: "reels" })?.action, "time-pin");
+  assert.equal(resolve({ key: "Enter", code: "Enter" }, { mode: "reels" })?.action, "time-pin");
+  assert.equal(resolve({ key: "Enter", code: "Enter" }, { mode: "reels", singleKeyShortcuts: false })?.action, "time-pin");
+  assert.equal(resolve({ key: "Enter", code: "Enter", shiftKey: true }, { mode: "reels" }), null);
+  assert.equal(resolve({ key: "Enter", code: "Enter" }, { mode: "reels", isWidgetFocused: true }), null);
+  assert.equal(resolve({ key: "Enter", code: "Enter" }, { mode: "reels", isTyping: true }), null);
   assert.equal(resolve({ key: "g", code: "KeyG" }, { mode: "reels" })?.action, "voice-dictate");
   assert.equal(resolve({ key: " ", code: "Space" }, { mode: "reels" })?.action, "video-play-toggle");
   assert.equal(resolve({ key: " ", code: "Space" }, { mode: "reels", isWidgetFocused: true }), null);
@@ -247,6 +252,12 @@ test("web keymap.mjs: global keys, mode and project zapping, recording, and HQ/R
   assert.deepEqual(resolveAppShortcut({ key: "R", code: "KeyR", shiftKey: true }, { mode: "design" }), { action: "rec-toggle", preventDefault: true });
   assert.equal(resolveAppShortcut({ key: "k", metaKey: true }, { mode: "design" })?.action, "command-palette");
   assert.equal(resolveAppShortcut({ key: "s", code: "KeyS" }, { mode: "design" }), null);
+
+  // Alt+G (including macOS Option+G producing "©") triggers voice-dictate even while typing in a note textarea
+  assert.deepEqual(resolve({ key: "g", code: "KeyG", altKey: true }, { mode: "reels", isTyping: true }), { action: "voice-dictate", preventDefault: true });
+  assert.deepEqual(resolve({ key: "\u00a9", code: "KeyG", altKey: true }, { mode: "design", isTyping: true }), { action: "voice-dictate", preventDefault: true });
+  assert.deepEqual(resolve({ key: "\u00a9", code: "KeyG", altKey: true }, { mode: "texts", isTyping: true }), { action: "voice-dictate", preventDefault: true });
+  assert.equal(resolve({ key: "g", code: "KeyG", altKey: true, ctrlKey: true }, { mode: "reels", isTyping: true }), null, "AltGr (Ctrl+Alt+G) must not fire voice-dictate");
   assert.ok(SHORTCUT_GROUPS.length >= 4 && SHORTCUT_GROUPS.every((g) => g.title && g.items.length));
 });
 

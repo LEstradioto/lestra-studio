@@ -5,7 +5,16 @@
   overflow-y: auto; background: var(--stage); padding: 62px 24px 120px;
 }
 .dz.strip-pinned .tstage { padding-bottom: 186px; }
-.doc-sheet { max-width: 700px; margin: 0 auto; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 32px 36px 40px; box-shadow: var(--shadow); }
+.doc-sheet { position: relative; max-width: 700px; margin: 0 auto; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 32px 36px 40px; box-shadow: var(--shadow); transition: border-color .16s var(--ease-out), box-shadow .16s var(--ease-out); }
+:root:not([data-decision-frame="off"]) .doc-sheet[data-decision-state] {
+  border-color: var(--df-color);
+  box-shadow:
+    0 0 0 1px var(--df-color),
+    0 12px 36px color-mix(in srgb, var(--df-color) 18%, rgba(0, 0, 0, 0.28));
+}
+:root:not([data-decision-frame="off"]) .doc-sheet.style-github[data-decision-state] {
+  padding-top: 32px;
+}
 .doc-head { display: flex; flex-direction: column; gap: 8px; padding-bottom: 18px; margin-bottom: 22px; border-bottom: 1px solid var(--line); }
 .doc-head h1 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.25; }
 .doc-toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

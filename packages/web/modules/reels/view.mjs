@@ -6,6 +6,7 @@ import { t as tr } from "../../core/i18n.mjs";
 import { STATUS_LABEL, apiUrl, esc, fmtSec, getDraft, registerDraftBaseline, runtime, ui } from "../../core/context.mjs";
 import { hasUndo } from "../../core/undo.mjs";
 import { annotationsHtml } from "../../ui/annotations.mjs";
+import { decisionFrameMeta, decisionTabHtml } from "../../ui/decision-frame.mjs";
 import {
   bucketFilterShortLabel, countBuckets, isStripOpenOrPinned, statusRulerHtml, stripDotsHtml,
 } from "../../ui/filmstrip.mjs";
@@ -158,6 +159,7 @@ export function renderReels(proj) {
     ? ` data-compare-mode="${esc(effectiveMode)}" data-flip-before="${reelCompare.flipShowingBefore ? "1" : "0"}"`
     : "";
   const st = active?.status || "draft";
+  const decMeta = active ? decisionFrameMeta(st) : null;
   const canFinalHd = ["approved_draft", "ready_for_final", "final"].includes(st);
   const canUndo = hasUndo("reels");
   const stripOpen = isStripOpenOrPinned("reels");
@@ -214,9 +216,9 @@ export function renderReels(proj) {
             id: "btnReelTimePin",
             icon: "pin",
             label: tr("noteTime"),
-            kbd: "⇧C",
+            kbd: "↵",
             badgeHtml: '<span id="reelDockPinTime" class="mono">@00:00</span>',
-            attrs: 'aria-keyshortcuts="Shift+C"',
+            attrs: 'aria-keyshortcuts="Enter Shift+C"',
             title: tr("pauseAndNoteHint"),
           },
           {
@@ -247,7 +249,7 @@ export function renderReels(proj) {
 
   return `<section class="dz ${active ? "has-rail" : ""} ${active && ui.reelPanelOpen ? "drawer-open" : ""} ${stripOpen ? "strip-open" : ""} ${stripPeek ? "strip-peek" : ""} ${stripPinned ? "strip-pinned" : ""}" id="reelStageRoot">
     ${active ? `<div class="hud tl hud-single">
-      <button type="button" id="reelTitleBtn" class="rev-trigger ${stripOpen ? "on" : ""}" aria-expanded="${stripOpen}" title="${tr("openFilmstripAndFiltersQ", { value: esc(active.title) })}">
+      <button type="button" id="reelTitleBtn" class="rev-trigger ${stripOpen ? "on" : ""}" aria-expanded="${stripOpen}" title="${tr("openFilmstripAndFiltersQ", { value: esc(`${active.title} (${active.id})`) })}">
         <span class="dot ${bucketOf("reels", active, { proj })}" aria-hidden="true"></span>
         <span class="rev-full">${esc(active.title)}</span>
         <span class="rev-short">${esc(active.title)}</span>
@@ -255,6 +257,7 @@ export function renderReels(proj) {
         ${reels.length > 1 ? `<span class="rev-chev" aria-hidden="true">▾</span>` : ""}
       </button>
       ${unreadHudPillHtml(active, { id: "reelUnreadPill" })}
+      <span class="hud-meta-quiet" id="reelIdMeta" title="${esc(active.id)}">${esc(active.id)}</span>
     </div>` : ""}
     ${reelRailHtml}
 
@@ -269,7 +272,8 @@ export function renderReels(proj) {
           ? `<button type="button" class="rcb-btn rcb-flip-btn" id="btnReelFlipToggle" title="${tr("switchRoundsHint", { prevRound, curRound })}">${tr("showingSwitch", { value: reelCompare.flipShowingBefore ? tr("rBefore", { prevRound }) : tr("rAfter", { curRound }) })}</button>`
           : `<span class="rcb-round mono" id="reelCompareRoundLabel">r${prevRound} ↔ r${curRound}</span>`}
       </div>` : ""}
-      <div class="player ${playerShape}" id="reelPlayerWrap"${playerStyle}${playerCompareAttrs}>
+      <div class="player ${playerShape}" id="reelPlayerWrap"${playerStyle}${playerCompareAttrs}${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>
+        ${decisionTabHtml(st, { id: "reelDecisionTab" })}
         ${videoSrc
           ? `<video id="reelPlayer" data-reel-id="${esc(active.id)}" data-media-src="${esc(videoSrc)}" data-src="${esc(videoSrc)}" controls playsinline preload="metadata" src="${videoSrc}"${active.thumbReady ? ` poster="${media(active.thumbnail)}"` : ""}></video>`
           : `<div class="ph">${tr("draftHasNotRenderedYet")}</div>`}
@@ -353,6 +357,7 @@ export function renderReels(proj) {
       <div class="drawer-body">
         ${roundContextCardHtml({ targetType: "reel", targetId: active.id, item: active })}
         <div style="display:flex;flex-direction:column;gap:4px">
+          <span class="mono muted" style="font-size:11.5px;user-select:all">${esc(active.id)}</span>
           <h2>${esc(active.title)}</h2>
           ${active.hook ? `<div class="muted">${esc(active.hook)}</div>` : ""}
         </div>

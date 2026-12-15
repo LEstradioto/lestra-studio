@@ -1,4 +1,4 @@
-import { applyTheme, clearModalDrafts } from "./shell/appearance.mjs";
+import { applyDecisionFrame, applyTheme, clearModalDrafts } from "./shell/appearance.mjs";
 import { resetItemState } from "./modules/design/stage.mjs";
 import { openHistoryModal } from "./ui/history.mjs";
 import { bindRuntime, refreshState } from "./core/runtime.mjs";
@@ -25,7 +25,9 @@ import { initFrameLightbox } from "./ui/annotations.mjs";
 import { initFilmstripTracking, setModeStrip } from "./ui/filmstrip.mjs";
 import { bindBrandLogoFallback } from "./ui/icons.mjs";
 import { triggerNotifyAgent } from "./ui/review-cards.mjs";
+import { flushActiveRecordingOnPagehide } from "./ui/recorder.mjs";
 import { setToolsOpen } from "./ui/tool-rail.mjs";
+import { bindVideoHoldSpeed } from "./ui/video-hold-speed.mjs";
 
 
 let shellInitialized = false;
@@ -66,6 +68,7 @@ export function initShell() {
   bindCommandPalette();
 
   bindKeyboard();
+  bindVideoHoldSpeed();
 
   // Clique de mouse não deixa foco preso no botão; senão Espaço reativaria o botão em vez de alternar A↔B.
   // Nunca desfoca inputs/textareas que o handler do clique acabou de focar intencionalmente (ex.: Nota @tempo, Ajustar).
@@ -104,6 +107,7 @@ export function initShell() {
   });
 
   applyTheme(safeGet("ls_theme", "dark"));
+  applyDecisionFrame(ui.decisionFrame);
   document.getElementById("btnTheme").onclick = () => {
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     applyTheme(next);
@@ -217,6 +221,7 @@ export function initShell() {
     flushActiveDesignAutoSave({ keepalive: true });
     flushActiveReelNoteAutoSave({ keepalive: true });
     flushActiveVaTextNoteAutoSave({ keepalive: true });
+    flushActiveRecordingOnPagehide();
     flushAllVisibleDrafts();
     saveSessionState();
   });

@@ -19,7 +19,14 @@
 .interactive-bar button.on { background: var(--hover); color: var(--ink); }
 .interactive-bar .ib-sep { width: 1px; height: 14px; background: var(--line-2); margin: 0 3px; }
 .interactive-wrap {
+  position: relative;
   flex: 1; min-height: 0; width: 100%; display: flex; justify-content: center; align-items: stretch; overflow: auto;
+}
+:root:not([data-decision-frame="off"]) .interactive-wrap[data-decision-state] .interactive-frame {
+  border-color: var(--df-color);
+  box-shadow:
+    0 0 0 1px var(--df-color),
+    0 12px 36px color-mix(in srgb, var(--df-color) 22%, rgba(0, 0, 0, 0.42));
 }
 .interactive-frame {
   width: 100%; height: 100%; border: 1px solid var(--line-2); border-radius: 12px; background: #fff;
@@ -96,6 +103,33 @@ button.chip:active { transform: scale(0.97); }
 #main:fullscreen { background: var(--stage); }
 .stage-host {
   position: absolute; inset: 0; right: var(--dw); min-width: 0; min-height: 0;
+}
+:root:not([data-decision-frame="off"]) .stage-host[data-decision-state]::after {
+  content: "";
+  position: absolute; inset: 0; pointer-events: none; z-index: 4;
+  box-shadow:
+    inset 0 0 0 2px var(--df-color),
+    inset 0 0 26px color-mix(in srgb, var(--df-color) 16%, transparent);
+}
+.stage-host > .stage-dec-tab {
+  left: auto; right: 16px; top: 2px; transform: none;
+}
+@media (max-width: 899px), (max-height: 640px) {
+  .stage-host > .stage-dec-tab {
+    left: auto; right: 8px; top: 48px; transform: none;
+    border-radius: 999px;
+  }
+  :root:not([data-decision-frame="off"]) .stage-host[data-decision-state] eyeball-inspector {
+    --eb-stage-pad: 76px 24px 92px;
+    --eb-stage-pad-sm: 76px 8px 84px;
+  }
+}
+.tech-card { position: relative; }
+:root:not([data-decision-frame="off"]) .tech-card[data-decision-state] {
+  border-color: var(--df-color);
+  box-shadow:
+    0 0 0 1px var(--df-color),
+    0 12px 36px color-mix(in srgb, var(--df-color) 20%, rgba(0, 0, 0, 0.32));
 }
 .stage-host eyeball-inspector {
   display: block; width: 100%; height: 100%;

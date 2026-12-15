@@ -15,7 +15,8 @@ import { bindGuide, renderGuide } from "../modules/guide/view.mjs";
 import { bindHq, buildHqModel, renderHq } from "../modules/hq/view.mjs";
 import { bindReels } from "../modules/reels/bind.mjs";
 import {
-  flushActiveReelNoteAutoSave, flushActiveVaTextNoteAutoSave, reelLiveNote, resetReelLiveNoteState,
+  flushActiveReelNoteAutoSave, flushActiveVaTextNoteAutoSave, forgetReelAnnotationCache, reelLiveNote,
+  rememberReelAnnotationCache, resetReelLiveNoteState,
 } from "../modules/reels/live-note.mjs";
 import { renderReels } from "../modules/reels/view.mjs";
 import { bindTexts, renderTexts } from "../modules/texts/view.mjs";
@@ -27,6 +28,7 @@ import { hydrateRecordingCards } from "../ui/recorder/cards.mjs";
 import { reattachRecorderUi } from "../ui/recorder/hud.mjs";
 import { notifyRecContextChange } from "../ui/recorder/telemetry.mjs";
 import { restoreRecPlayers, snapshotRecPlayers } from "../ui/review-cards.mjs";
+import { syncActiveVoiceUi } from "../ui/voice.mjs";
 import { switchMode, switchProject } from "./navigation.mjs";
 import { renderSysPop, syncSysButtonIndicator } from "./system-popover.mjs";
 
@@ -168,9 +170,12 @@ export function bindSharedAnnotations(proj) {
       const annId = b.dataset.delAnn;
       const existing = (proj.annotations || []).find((a) => a.id === annId);
       const res = await req(projPath(proj, `/annotations/${encodeURIComponent(annId)}`), { method: "DELETE" });
+      forgetReelAnnotationCache(annId);
       if (reelLiveNote.annId === annId) resetReelLiveNoteState();
       if (existing) {
-        pushAnnotationUndo(ui.mode, proj.id, { kind: "delete", ann: existing });
+        pushAnnotationUndo(ui.mode, proj.id, { kind: "delete", ann: existing }, {
+          onUndone: () => rememberReelAnnotationCache(annId, existing.text || ""),
+        });
       }
       toast(tr("noteRemovedZToUndo"));
       if (res?.state) applyState(res.state, { force: true });
@@ -425,6 +430,7 @@ export function renderAll() {
   }
 
   bind(proj);
+  syncActiveVoiceUi();
   if (proj) bindSharedAnnotations(proj);
   bindRecTriggers(main);
   if (proj) hydrateRecordingCards(proj, main);

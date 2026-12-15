@@ -7,10 +7,17 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createProject } from "../packages/core/projects.mjs";
-import { buildAgentPacket, cleanTelemetryEvents, createRecording, getRecording, listRecordings,
-  optimizeRecordingVideoAsync, recordingFeedback, resolveRecordingFile, saveRecordingMedia, updateRecording } from "../packages/core/recordings.mjs";
+import {
+  MAX_RECORDING_DURATION_MS, MAX_RECORDING_KEYFRAMES, appendRecordingChunk, buildAgentPacket,
+  checkpointRecording, cleanTelemetryEvents, cleanupSettledRecordings, computeFfmpegTimeoutMs,
+  createRecording, finalizeRecording, getRecording, listRecordings, optimizeRecordingVideoAsync,
+  recordingFeedback, recoverStaleRecordings, resolveRecordingFile, saveRecordingMedia,
+  saveRecordingMediaFromFile, updateRecording,
+} from "../packages/core/recordings.mjs";
 import { RECORDING_DEFAULTS, loadStudioConfig, updateStudioLocalSettings } from "../packages/core/storage.mjs";
+import { streamRequestToFile } from "../packages/server/http.mjs";
 import { createStudioServer } from "../packages/server/server.mjs";
+import { transcribeRecordingFile } from "../packages/server/upload.mjs";
 
 const frame = { tMs: 900, seq: 1, reason: "click", dataUrl: "data:image/jpeg;base64,/9j/2Q==" };
 const initialContext = { assetType: "video", assetPath: "draft.mp4", itemId: "intro", videoTimeSec: 3 };
@@ -99,7 +106,7 @@ test("agent packet aligns speech, DOM, assets, playback ranges, annotations and 
 
 test("invalid keyframes publish no partial recordings and valid PNG buffers keep their type", t => {
   const { root, project } = fixture(t);
-  for (const keyframes of [Array(49).fill(frame), [frame, { dataUrl: "data:image/png;base64,/9j/2Q==" }],
+  for (const keyframes of [Array(MAX_RECORDING_KEYFRAMES + 1).fill(frame), [frame, { dataUrl: "data:image/png;base64,/9j/2Q==" }],
     [Buffer.alloc(2 * 1024 * 1024 + 1)], [{ dataUrl: "data:text/plain;base64,aGVsbG8=" }]]) {
     assert.throws(() => createRecording("demo", { keyframes }, root), /keyframe/i);
     assert.deepEqual(listRecordings("demo", {}, root), []);
@@ -451,4 +458,368 @@ test("recording media STT prefers the configured timestamp model", async t => {
   })).json();
   assert.equal(seenModels[0], "timed-model");
   assert.equal(saved.transcript.segments.length, 1);
+});
+
+test("incremental streaming chunks, idempotent seq retries, checkpoints, finalize and 3-digit keyframes", async t => {
+  const { json, base, root } = await setup(t);
+
+  // Start an in-progress live recording (stays hidden from listRecordings & feedback until finalized)
+  const started = await (await json("/api/projects/demo/recordings", {
+    inProgress: true, title: "Long walkthrough", mode: "design", targetType: "project", hasVideo: true, hasAudio: true,
+  })).json();
+  const id = started.recording.id;
+  assert.equal(started.recording.inProgress, true);
+  assert.deepEqual(listRecordings("demo", {}, root), []);
+  assert.deepEqual(recordingFeedback("demo", { status: "open" }, root), []);
+
+  // Cross-origin chunk rejected with 403; bad MIME rejected with 415
+  const chunkUrl = base + `/api/projects/demo/recordings/${id}/media/chunk`;
+  assert.equal((await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", Origin: "https://evil.example", "X-Chunk-Seq": "0" }, body: "abc",
+  })).status, 403);
+  assert.equal((await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "text/plain", "X-Chunk-Seq": "0" }, body: "abc",
+  })).status, 415);
+
+  // Append chunk 0, duplicate retry chunk 0 (idempotent!), out-of-order chunk 2 (409!), then chunk 1
+  const c0 = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "0" }, body: Buffer.from("HEADER-"),
+  })).json();
+  assert.equal(c0.ok, true);
+  assert.equal(c0.duplicate, false);
+  assert.equal(c0.rawBytes, 7);
+  const c0Dup = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "0" }, body: Buffer.from("HEADER-"),
+  })).json();
+  assert.equal(c0Dup.duplicate, true);
+  assert.equal(c0Dup.rawBytes, 7, "Retried chunk seq 0 must not double-append bytes");
+  assert.equal((await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "2" }, body: Buffer.from("SKIP"),
+  })).status, 409);
+  assert.equal((await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/mp4", "X-Chunk-Seq": "1" }, body: Buffer.from("MISMATCH"),
+  })).status, 415);
+  const c1 = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "1" }, body: Buffer.from("BODY-123"),
+  })).json();
+  assert.equal(c1.rawBytes, 15);
+
+  // Checkpoint flushes telemetry + 105 keyframes (proves 3-digit kf-105.jpg works end-to-end!)
+  const cp1 = await (await json(`/api/projects/demo/recordings/${id}/checkpoint`, {
+    durationMs: 120_000,
+    events: [{ tMs: 1000, type: "click", x: 0.2, y: 0.3 }],
+    keyframes: Array.from({ length: 105 }, (_, i) => ({ ...frame, tMs: i * 1000 })),
+  })).json();
+  assert.equal(cp1.ok, true);
+  assert.equal(cp1.keyframeCount, 105);
+  assert.equal(cp1.eventCount, 1);
+
+  // Finalize publishes the recording cleanly and is idempotent on repeat calls
+  const fin1 = await (await json(`/api/projects/demo/recordings/${id}/finalize`, {
+    durationMs: 185_000,
+    events: [{ tMs: 180_000, type: "chapter", key: "M" }],
+    keyframes: [{ ...frame, tMs: 180_000 }],
+  })).json();
+  assert.equal(fin1.ok, true);
+  assert.equal(fin1.alreadyFinalized, false);
+  assert.equal(fin1.recording.inProgress, false);
+  assert.equal(fin1.recording.durationMs, 185_000);
+  assert.equal(fin1.recording.keyframeCount, 106);
+  assert.equal(fin1.recording.eventCount, 2);
+
+  const fin2 = await (await json(`/api/projects/demo/recordings/${id}/finalize`, { durationMs: 999_999 })).json();
+  assert.equal(fin2.alreadyFinalized, true);
+  assert.equal(fin2.recording.durationMs, 185_000);
+
+  // Exact concatenated bytes on disk, visible in listRecordings, and 3-digit keyframe served over HTTP
+  const rawFile = resolveRecordingFile("demo", id, "raw.webm", root);
+  assert.equal(fs.readFileSync(rawFile, "utf8"), "HEADER-BODY-123");
+  assert.equal(listRecordings("demo", {}, root).length, 1);
+  const kf106 = await fetch(base + `/media/demo/recordings/${id}/frames/kf-106.jpg`);
+  assert.equal(kf106.status, 200);
+});
+
+test("crash recovery auto-finalizes stale recordings with data, cleans empty drafts, and preserves active ones", t => {
+  const { root } = fixture(t);
+
+  // 1. Stale draft with chunks & events -> recovered
+  const withData = createRecording("demo", { inProgress: true, title: "Crashed mid-session", hasVideo: true }, root);
+  appendRecordingChunk("demo", withData.id, Buffer.from("PARTIAL-WEBM"), { mime: "video/webm", seq: 0 }, root);
+
+  // 2. Stale empty draft -> cleaned up
+  const empty = createRecording("demo", { inProgress: true, title: "Empty draft" }, root);
+
+  // 3. Active fresh draft -> untouched
+  const fresh = createRecording("demo", { inProgress: true, title: "Still recording" }, root);
+
+  // Backdate the first two recordings' lastChunkAt by 5 minutes
+  const oldIso = new Date(Date.now() - 5 * 60_000).toISOString();
+  for (const recId of [withData.id, empty.id]) {
+    const metaPath = path.join(path.dirname(resolveRecordingFile("demo", recId, "agent-packet.json", root)), "meta.json");
+    const m = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+    m.lastChunkAt = oldIso;
+    fs.writeFileSync(metaPath, JSON.stringify(m));
+  }
+
+  const recovered = recoverStaleRecordings(root, { staleAfterMs: 60_000 });
+  assert.equal(recovered.length, 1);
+  assert.equal(recovered[0].meta.id, withData.id);
+  assert.equal(recovered[0].meta.inProgress, false);
+  assert.equal(recovered[0].meta.recovered, true);
+
+  const visible = listRecordings("demo", {}, root);
+  assert.deepEqual(visible.map(r => r.id), [withData.id]);
+  const allIncludingLive = listRecordings("demo", { includeInProgress: true }, root);
+  assert.deepEqual(allIncludingLive.map(r => r.id).sort(), [fresh.id, withData.id].sort(), "Empty crashed draft removed, fresh live draft preserved");
+});
+
+test("media chunk safety ceilings and ffmpeg timeout scaling protect memory and disk", t => {
+  const { root } = fixture(t);
+  const rec = createRecording("demo", { inProgress: true, title: "Ceiling test", hasVideo: true }, root);
+  appendRecordingChunk("demo", rec.id, Buffer.alloc(60, 1), { mime: "video/webm", seq: 0, maxBytes: 100 }, root);
+  assert.throws(
+    () => appendRecordingChunk("demo", rec.id, Buffer.alloc(50, 2), { mime: "video/webm", seq: 1, maxBytes: 100 }, root),
+    (err) => err.statusCode === 413 && err.code === "MEDIA_SIZE_LIMIT",
+  );
+  assert.throws(
+    () => appendRecordingChunk("demo", rec.id, Buffer.alloc(50, 2), { mime: "video/webm", seq: 1, maxChunkBytes: 32 }, root),
+    (err) => err.statusCode === 413,
+  );
+  assert.equal(fs.statSync(resolveRecordingFile("demo", rec.id, "raw.webm", root)).size, 60, "Rejected oversized chunk leaves disk bytes intact");
+  assert.equal(computeFfmpegTimeoutMs(10_000, 500_000), 120_000);
+  assert.ok(computeFfmpegTimeoutMs(600_000, 50 * 1024 * 1024) >= 360_000);
+  assert.equal(computeFfmpegTimeoutMs(10 * 3600 * 1000, 2 * 1024 * 1024 * 1024), 30 * 60 * 1000);
+});
+
+test("segmented STT splits multi-slice media with real ffmpeg and offsets timestamps accurately", async t => {
+  if (spawnSync("ffmpeg", ["-version"], { stdio: "ignore" }).status !== 0) return t.skip("ffmpeg unavailable");
+  const { root } = fixture(t);
+  const rec = createRecording("demo", { title: "Long audio", hasVideo: true, hasAudio: true }, root);
+  const tmpWebm = path.join(os.tmpdir(), `studio-seg-stt-${Date.now()}.webm`);
+  t.after(() => fs.rmSync(tmpWebm, { force: true }));
+  execFileSync("ffmpeg", [
+    "-y", "-v", "error",
+    "-f", "lavfi", "-i", "color=c=black:s=64x64:d=5:r=4",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+    "-c:v", "libvpx", "-c:a", "libopus", tmpWebm,
+  ]);
+  const meta = saveRecordingMedia("demo", rec.id, fs.readFileSync(tmpWebm), { mime: "video/webm", optimize: false }, root);
+  const rawPath = resolveRecordingFile("demo", rec.id, "raw.webm", root);
+
+  const calls = [];
+  const merged = await transcribeRecordingFile(rawPath, meta, {
+    ffmpegPath: "ffmpeg",
+    segmentSec: 2,
+    transcribeAudioBuffer: async (buf, mime) => {
+      const idx = calls.length;
+      calls.push({ bytes: buf.length, mime });
+      return {
+        ok: true,
+        provider: "mock-whisper",
+        text: `Part ${idx + 1}`,
+        segments: [{ start: 0.2, end: 1.4, text: `Part ${idx + 1}` }],
+      };
+    },
+  });
+  assert.equal(calls.length, 3, "5s audio with 2s segmentSec splits into 3 slices");
+  assert.equal(merged.ok, true);
+  assert.equal(merged.text, "Part 1 Part 2 Part 3");
+  assert.equal(merged.segments.length, 3);
+  assert.ok(merged.segments[0].start < 0.5);
+  assert.ok(merged.segments[1].start >= 1.8 && merged.segments[1].start <= 2.6, `Expected slice 2 shifted ~2s, got ${merged.segments[1].start}`);
+  assert.ok(merged.segments[2].start >= 3.8 && merged.segments[2].start <= 4.6, `Expected slice 3 shifted ~4s, got ${merged.segments[2].start}`);
+
+  // Partial slice failure must NOT report ok:true (retried once, flags partial failure)
+  let sliceAttempts = 0;
+  const partial = await transcribeRecordingFile(rawPath, meta, {
+    ffmpegPath: "ffmpeg",
+    segmentSec: 2,
+    transcribeAudioBuffer: async () => {
+      sliceAttempts += 1;
+      // Fail slice #2 on both initial attempt (call 2) and retry (call 3)
+      if (sliceAttempts === 2 || sliceAttempts === 3) return { ok: false, error: "stt timeout" };
+      return { ok: true, provider: "mock-whisper", text: `Ok ${sliceAttempts}`, segments: [{ start: 0.1, end: 0.8, text: `Ok ${sliceAttempts}` }] };
+    },
+  });
+  assert.equal(partial.ok, false);
+  assert.equal(partial.partial, true);
+  assert.deepEqual(partial.failedSlices, [1]);
+  assert.equal(partial.segments.length, 2);
+});
+
+test("streaming integrity: mismatch/MIME/symlink/duration guards, checkpoint idempotency, rollback, closing grace and SSE state contract", async t => {
+  const { json, base, root } = await setup(t);
+
+  // 1. Duration ceiling enforced on create, checkpoint, and finalize (#13)
+  assert.throws(
+    () => createRecording("demo", { durationMs: MAX_RECORDING_DURATION_MS + 50_000 }, root),
+    (err) => err.statusCode === 400 && err.code === "DURATION_LIMIT",
+  );
+
+  // 2. Start inProgress recording returns updated state (#14)
+  const started = await (await json("/api/projects/demo/recordings", {
+    inProgress: true, title: "Integrity check", mode: "design", targetType: "project", hasVideo: true, hasAudio: true,
+  })).json();
+  assert.ok(started.state?.revision, "POST /recordings inProgress returns state");
+  const id = started.recording.id;
+
+  // 3. Full /media upload rejected while inProgress (#9)
+  assert.equal((await fetch(base + `/api/projects/demo/recordings/${id}/media`, {
+    method: "POST", headers: { "Content-Type": "video/webm" }, body: Buffer.from("FULL"),
+  })).status, 409);
+
+  // 4. Chunk append, altered retry rejected with 409 CHUNK_MISMATCH (#1), exact MIME mismatch rejected with 415 (#9)
+  const chunkUrl = base + `/api/projects/demo/recordings/${id}/media/chunk`;
+  const r0 = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "0" }, body: Buffer.from("AAA"),
+  })).json();
+  assert.ok(r0.state?.revision, "POST /media/chunk returns state");
+  const badRetry = await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "0" }, body: Buffer.from("AAABBB"),
+  });
+  assert.equal(badRetry.status, 409);
+  assert.equal((await badRetry.json()).code, "CHUNK_MISMATCH");
+  const mimeSwitch = await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "audio/webm", "X-Chunk-Seq": "1" }, body: Buffer.from("BBB"),
+  });
+  assert.equal(mimeSwitch.status, 415, "Switching video/webm -> audio/webm on same recording must be rejected");
+
+  // 5. Partial raw file tail reconciled back to committed meta.rawBytes before next append (#6)
+  const rawPath = resolveRecordingFile("demo", id, "raw.webm", root);
+  fs.appendFileSync(rawPath, Buffer.from("CORRUPT-TAIL"));
+  const r1 = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "1" }, body: Buffer.from("BBB"),
+  })).json();
+  assert.equal(r1.rawBytes, 6);
+  assert.equal(fs.readFileSync(rawPath, "utf8"), "AAABBB");
+
+  // 6. Invalid 2nd keyframe in checkpoint leaves zero orphan frames and lets retry succeed (#6),
+  //    and idempotent checkpointSeq retry does not duplicate events or frames (#7)
+  assert.throws(
+    () => checkpointRecording("demo", id, {
+      checkpointSeq: 0,
+      events: [{ tMs: 100, type: "click" }],
+      keyframes: [frame, { dataUrl: "data:image/png;base64,/9j/2Q==" }],
+    }, root),
+    /keyframe/i,
+  );
+  const cp0 = await (await json(`/api/projects/demo/recordings/${id}/checkpoint`, {
+    checkpointSeq: 0,
+    durationMs: 1500,
+    events: [{ tMs: 100, type: "click" }],
+    keyframes: [frame],
+  })).json();
+  assert.ok(cp0.state?.revision, "POST /checkpoint returns state");
+  assert.equal(cp0.eventCount, 1);
+  assert.equal(cp0.keyframeCount, 1);
+  const cp0Dup = await (await json(`/api/projects/demo/recordings/${id}/checkpoint`, {
+    checkpointSeq: 0,
+    durationMs: 1500,
+    events: [{ tMs: 100, type: "click" }],
+    keyframes: [frame],
+  })).json();
+  assert.equal(cp0Dup.duplicate, true);
+  assert.equal(cp0Dup.eventCount, 1);
+  assert.equal(cp0Dup.keyframeCount, 1);
+
+  // 7. pagehide closing intent allows in-flight chunk to land before grace-window recovery (#2)
+  const closingCp = await (await json(`/api/projects/demo/recordings/${id}/checkpoint`, {
+    durationMs: 2500, closing: true, expectedChunkSeq: 2,
+  })).json();
+  assert.equal(closingCp.ok, true);
+  assert.equal(recoverStaleRecordings(root, { closingGraceMs: 5000 }).length, 0, "Grace window keeps recording open for in-flight chunk");
+  const r2 = await (await fetch(chunkUrl, {
+    method: "POST", headers: { "Content-Type": "video/webm", "X-Chunk-Seq": "2" }, body: Buffer.from("CCC"),
+  })).json();
+  assert.equal(r2.rawBytes, 9);
+  const recList = recoverStaleRecordings(root, { closingGraceMs: 0 });
+  assert.equal(recList.length, 1);
+  assert.equal(fs.readFileSync(rawPath, "utf8"), "AAABBBCCC");
+
+  // 8. Finalize after recovery with trailing unpersisted events must reject with 409 instead of silently dropping (#3)
+  assert.throws(
+    () => finalizeRecording("demo", id, { events: [{ tMs: 3000, type: "chapter" }] }, root),
+    (err) => err.statusCode === 409 && err.code === "RECORDING_ALREADY_FINALIZED",
+  );
+
+  // 9. Symlink sources rejected by saveRecordingMediaFromFile & appendRecordingChunk (#12)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-sym-"));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const realTarget = path.join(tmpDir, "real.bin");
+  const symSource = path.join(tmpDir, "link.bin");
+  fs.writeFileSync(realTarget, "SECRET");
+  fs.symlinkSync(realTarget, symSource);
+  const rec2 = createRecording("demo", { title: "Symlink guard" }, root);
+  assert.throws(() => saveRecordingMediaFromFile("demo", rec2.id, symSource, { mime: "video/webm" }, root), /symlink/i);
+  const rec3 = createRecording("demo", { inProgress: true, title: "Symlink chunk guard" }, root);
+  assert.throws(() => appendRecordingChunk("demo", rec3.id, symSource, { mime: "video/webm", seq: 0 }, root), /symlink/i);
+
+  // 10. streamRequestToFile must not delete a preexisting file on EEXIST (#11)
+  const { Readable } = await import("node:stream");
+  await assert.rejects(() => streamRequestToFile(Readable.from([Buffer.from("new")]), realTarget, 1024), /EEXIST/);
+  assert.equal(fs.readFileSync(realTarget, "utf8"), "SECRET");
+
+  // 11. Archiving a resolved recording clears pending transcriptStatus (#10)
+  updateRecording("demo", rec2.id, { status: "resolved", transcriptStatus: "pending" }, root);
+  cleanupSettledRecordings("demo", { cleanRaw: false }, root);
+  assert.equal(getRecording("demo", rec2.id, root).meta.transcriptStatus, "none");
+
+  // 12. Retrying chunk seq 0 with identical bytes but different MIME rejected with 415 (#9),
+  //     retried checkpoint with divergent event rejected with 409 CHECKPOINT_MISMATCH (#7),
+  //     and truncated raw file below committed rawBytes fails closed with 500 RECORDING_CORRUPT (#6)
+  appendRecordingChunk("demo", rec3.id, Buffer.from("AAA"), { mime: "video/webm", seq: 0 }, root);
+  assert.throws(
+    () => appendRecordingChunk("demo", rec3.id, Buffer.from("AAA"), { mime: "audio/webm", seq: 0 }, root),
+    (err) => err.statusCode === 415,
+  );
+  checkpointRecording("demo", rec3.id, { checkpointSeq: 0, events: [{ tMs: 100, type: "click" }] }, root);
+  assert.throws(
+    () => checkpointRecording("demo", rec3.id, { checkpointSeq: 0, events: [{ tMs: 100, type: "chapter" }] }, root),
+    (err) => err.statusCode === 409 && err.code === "CHECKPOINT_MISMATCH",
+  );
+  fs.truncateSync(resolveRecordingFile("demo", rec3.id, "raw.webm", root), 1);
+  assert.throws(
+    () => appendRecordingChunk("demo", rec3.id, Buffer.from("BBB"), { mime: "video/webm", seq: 1 }, root),
+    (err) => err.statusCode === 500 && err.code === "RECORDING_CORRUPT",
+  );
+  assert.throws(
+    () => finalizeRecording("demo", rec3.id, { durationMs: 1000 }, root),
+    (err) => err.statusCode === 500 && err.code === "RECORDING_CORRUPT",
+  );
+
+  // 13. Closing grace window with expectedChunkSeq:-1 stays open inside grace window (#2),
+  //     and idempotent finalize retry with identical trailing events returns alreadyFinalized:true (#3)
+  const rec4 = createRecording("demo", { inProgress: true, title: "Grace and finalize retry" }, root);
+  checkpointRecording("demo", rec4.id, { closing: true, expectedChunkSeq: -1, durationMs: 500 }, root);
+  assert.equal(recoverStaleRecordings(root, { closingGraceMs: 5000 }).length, 0);
+  const trailing = [{ tMs: 500, type: "chapter", key: "M" }];
+  const fA = finalizeRecording("demo", rec4.id, { durationMs: 1000, events: trailing }, root);
+  assert.equal(fA.alreadyFinalized, false);
+  const fB = finalizeRecording("demo", rec4.id, { durationMs: 1000, events: trailing }, root);
+  assert.equal(fB.alreadyFinalized, true, "Identical finalize retry after lost response must succeed idempotently");
+
+  // 14. streamRequestToFile attaches limitCode on 413 (#4) and FIFO source rejects without blocking (#12)
+  const overflowTarget = path.join(tmpDir, "over.bin");
+  await assert.rejects(
+    () => streamRequestToFile(Readable.from([Buffer.alloc(20)]), overflowTarget, 10, { limitCode: "CHUNK_TOO_LARGE" }),
+    (err) => err.statusCode === 413 && err.code === "CHUNK_TOO_LARGE",
+  );
+  assert.equal(fs.existsSync(overflowTarget), false);
+  if (process.platform !== "win32" && spawnSync("mkfifo", [path.join(tmpDir, "pipe.fifo")]).status === 0) {
+    assert.throws(
+      () => appendRecordingChunk("demo", rec4.id, path.join(tmpDir, "pipe.fifo"), { mime: "video/webm", seq: 0 }, root),
+      (err) => err.statusCode === 400,
+    );
+  }
+
+  // 15. Multi-byte UTF-8 straddling the 256 KiB boundary in timeline.jsonl decodes cleanly (#13)
+  const rec5 = createRecording("demo", { inProgress: true, title: "UTF-8 boundary" }, root);
+  const padEvents = Array.from({ length: 520 }, (_, i) => ({
+    tMs: i * 10, type: "chapter", note: "x".repeat(480) + "ação-" + i,
+  }));
+  checkpointRecording("demo", rec5.id, { checkpointSeq: 0, durationMs: 5200, events: padEvents }, root);
+  finalizeRecording("demo", rec5.id, { durationMs: 5200 }, root);
+  const pkt5 = getRecording("demo", rec5.id, root).agentPacket;
+  assert.equal(pkt5.moments.length, 520);
+  assert.ok(pkt5.moments.every((m, i) => m.note.endsWith(`ação-${i}`)), "No UTF-8 replacement chars across 256 KiB read boundary");
 });

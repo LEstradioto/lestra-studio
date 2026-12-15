@@ -31,7 +31,7 @@ export const SHORTCUT_GROUPS = [
       { keys: "Shift+C", get label() { return tr("spatialPinDesignTimestampedNoteVideos"); } },
       { keys: "R / N", get label() { return tr("rejectDiscardReframeInCopy"); } },
       { keys: "U", get label() { return tr("returnToPendingDraft"); } },
-      { keys: "G / ⌘⇧M", get label() { return tr("startStopVoiceRecordingAutoSave"); } },
+      { keys: "G / ⌥G / ⌘⇧M", get label() { return tr("startStopVoiceRecordingAutoSave"); } },
       { keys: "⇧R", get label() { return tr("startStopReviewRecordingStageVoiceClicks"); } },
       { keys: "T / ⇧T / M", get label() { return tr("whileRecordingDrawToolMark"); } },
       { keys: "⌘Z / Ctrl+Z", get label() { return tr("undoLastActionOrNote"); } },
@@ -88,6 +88,7 @@ const act = (action, extra = {}) => ({ action, ...extra, preventDefault: true })
 function resolveGlobal({ key, code, k, shift, ctrl, meta, alt }, { isTyping }) {
   if ((meta || ctrl) && !alt && k === "k") return act("command-palette");
   if ((meta || ctrl) && shift && !alt && k === "m") return act("voice-dictate");
+  if (alt && !ctrl && !meta && !shift && (code === "KeyG" || k === "g")) return act("voice-dictate");
   if ((meta || ctrl) && !shift && !alt && k === "z" && !isTyping) return act("undo");
   if (key === "Escape") return act("escape");
   if (isTyping || meta) return null;
@@ -147,6 +148,7 @@ function resolveNavigation({ key, shift }, mode) {
     return shift ? act("video-seek", { deltaSec: 5 * dir }) : act("nav", { delta: dir });
   }
   if (shift) return null;
+  if (mode === "reels" && key === "Enter") return act("time-pin");
   if (mode === "reels" || mode === "texts") {
     if (key === "ArrowLeft" || key === "ArrowRight") return act("nav", { delta: key === "ArrowLeft" ? -1 : 1 });
     if (key === "Home" || key === "End") return act("nav-edge", { edge: key === "Home" ? "first" : "last" });

@@ -5,8 +5,8 @@ import { readCatalogSnapshot, withCatalogWrite } from "./projects.mjs";
 
 export function assertReviewedContent(item, hash, decision, patch) {
   const { expectedRound, expectedHash, expectedDecision, expectedUpdatedAt } = patch;
-  // Check both the catalog and the bytes about to receive the decision, including in-place media changes.
-  const hashChanged = expectedHash !== undefined && (expectedHash !== hash || expectedHash !== (item.contentHash ?? hash));
+  // Compare against the live content hash about to receive the decision (including in-place media changes).
+  const hashChanged = expectedHash !== undefined && expectedHash !== hash;
   if (hashChanged ||
       (expectedRound !== undefined && expectedRound !== (item.round || 1)) ||
       (expectedDecision !== undefined && expectedDecision !== decision) ||

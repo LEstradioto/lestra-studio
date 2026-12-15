@@ -18,7 +18,7 @@ import {
 } from "./capture.mjs";
 
 const PRODUCER_NAME = "visual-engine";
-const PRODUCER_VERSION = "0.1.1";
+const PRODUCER_VERSION = "0.1.2";
 
 async function loadCompareDeps(deps) {
   if (deps?.compareVisualPair && deps?.verifyChromeGroups) {

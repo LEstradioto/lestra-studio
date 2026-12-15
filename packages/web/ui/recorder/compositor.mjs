@@ -4,9 +4,9 @@ import { t as tr } from "../../core/i18n.mjs";
 import { STROKE_INK, drawContained, drawStroke } from "../strokes.mjs";
 import { getActiveRecContext } from "./context.mjs";
 
-const MAX_KEYFRAMES = 36;
+const MAX_KEYFRAMES = 200;
 
-const AUTO_KEYFRAME_LIMIT = 26; // preserve 10 slots for explicit clicks, drawings & marks
+const AUTO_KEYFRAME_LIMIT = 150; // preserve 50 slots for explicit clicks, drawings & marks
 
 export const COMPOSITOR_FPS = 24;
 
@@ -23,6 +23,10 @@ export const RIPPLE_TOTAL_MS = 3000;
 const SPEECH_KF_THROTTLE_MS = 1500;
 
 const VIDEO_KF_THROTTLE_MS = 1200;
+
+const LONG_SESSION_KF_THRESHOLD = 36;
+const LONG_SPEECH_KF_THROTTLE_MS = 4000;
+const LONG_VIDEO_KF_THROTTLE_MS = 3000;
 
 /* ───────── Stage Media Geometry & Canvas Drawing ───────── */
 export function resolveMediaRect(ctx) {
@@ -181,7 +185,11 @@ export function captureAnnotatedKeyframe(reason, seq = null) {
   if (!session) return;
   const isAutoReason = reason === "context_change" || reason === "speech_start" || reason === "video_pause" || reason === "video_seek";
   const maxAllowed = isAutoReason ? AUTO_KEYFRAME_LIMIT : MAX_KEYFRAMES;
-  if (session.keyframes.length >= maxAllowed) return;
+  const totalKeyframes = session.capturedKeyframeCount || 0;
+  if (totalKeyframes >= maxAllowed) return;
+  const isLongSession = totalKeyframes >= LONG_SESSION_KF_THRESHOLD;
+  const speechThrottle = isLongSession ? LONG_SPEECH_KF_THROTTLE_MS : SPEECH_KF_THROTTLE_MS;
+  const videoThrottle = isLongSession ? LONG_VIDEO_KF_THROTTLE_MS : VIDEO_KF_THROTTLE_MS;
   const nowPerf = performance.now();
   const ctx = getActiveRecContext() || session.lastContextObj;
   const liveVideoSec = ctx?.mode === "reels" && Number.isFinite(ctx.videoTimeSec)
@@ -192,9 +200,9 @@ export function captureAnnotatedKeyframe(reason, seq = null) {
   if (isAutoReason && autoSig === session.lastAutoKfSig) return;
   if (reason === "context_change" && nowPerf - session.lastContextKfAt < 650) return;
   if (reason === "context_change") session.lastContextKfAt = nowPerf;
-  if (reason === "speech_start" && nowPerf - (session.lastSpeechKfAt || 0) < SPEECH_KF_THROTTLE_MS) return;
+  if (reason === "speech_start" && nowPerf - (session.lastSpeechKfAt || 0) < speechThrottle) return;
   if (reason === "speech_start") session.lastSpeechKfAt = nowPerf;
-  if ((reason === "video_pause" || reason === "video_seek") && nowPerf - (session.lastVideoKfAt || 0) < VIDEO_KF_THROTTLE_MS) return;
+  if ((reason === "video_pause" || reason === "video_seek") && nowPerf - (session.lastVideoKfAt || 0) < videoThrottle) return;
   if (reason === "video_pause" || reason === "video_seek") session.lastVideoKfAt = nowPerf;
 
   const kfCanvas = session.kfCanvas || document.createElement("canvas");
@@ -236,6 +244,7 @@ export function captureAnnotatedKeyframe(reason, seq = null) {
     }
     if (dataUrl.startsWith("data:image/jpeg;base64,") && dataUrl.length * 0.75 <= KEYFRAME_MAX_BYTES) {
       session.lastAutoKfSig = autoSig;
+      session.capturedKeyframeCount = (session.capturedKeyframeCount || 0) + 1;
       session.keyframes.push({
         dataUrl,
         tMs: nowMs(),

@@ -37,7 +37,7 @@ function textHash(title, body) {
 }
 
 function textTracking(doc) {
-  return { ...roundFields(doc), contentHash: doc.contentHash ?? textHash(doc.title, doc.body), unread: isUnread(doc) };
+  return { ...roundFields(doc), contentHash: textHash(doc.title, doc.body), unread: isUnread(doc) };
 }
 
 function textsDir(projectId, rootDir) {

@@ -3,6 +3,7 @@ import { bucketOf } from "../../core/buckets.mjs";
 import { getLang, t as tr } from "../../core/i18n.mjs";
 // Design mode entry: loads the inspector bundle, renders the view and registers the recorder context.
 import { apiUrl, esc, runtime, ui } from "../../core/context.mjs";
+import { decisionFrameMeta, decisionTabHtml } from "../../ui/decision-frame.mjs";
 import {
   bucketFilterShortLabel, countBuckets, isStripOpenOrPinned, statusRulerHtml, stripDotsHtml,
 } from "../../ui/filmstrip.mjs";
@@ -64,6 +65,8 @@ export function renderDesign(proj) {
   const dec = item?.decision || "pending";
   const disp = formatBundleDisplay(bundle, proj);
   const isTechCard = Boolean(item?.isTechnicalPolish);
+  const stageDecStatus = isTechCard ? (bundle.technicalPolishApproved ? "approved" : "pending") : dec;
+  const decMeta = item ? decisionFrameMeta(stageDecStatus) : null;
   const invalidCap = Boolean(item && !isTechCard && isInvalidCapture(item));
   const isAllUnchangedRegression = ui.bucketFilter.design === "active" && bCounts.active === 0 && bCounts.unchanged > 0 && (bundle.kind === "regression" || bCounts.unchanged === bCounts.total);
   const showInteractive = Boolean(item && !isTechCard && m.hasPreview && (!m.hasImage || ui.interactive));
@@ -190,7 +193,8 @@ export function renderDesign(proj) {
     ${progressBarHtml(bCounts)}
     ${item
       ? (isTechCard
-        ? `<div class="tech-stage"><article class="tech-card">
+        ? `<div class="tech-stage"><article class="tech-card" id="designTechCard"${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>
+            ${decisionTabHtml(stageDecStatus, { id: "designDecisionTab" })}
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
               <span class="pill ${bundle.technicalPolishApproved ? "after" : "before"}">${bundle.technicalPolishApproved ? tr("approvedBadge") : tr("technicalPolishBadge")}</span>
               <span class="muted" style="font-size:12px">${tr("nonvisualChanges", { first: bundle.technicalPolish.length, second: bundle.technicalPolish.length > 1 ? "s" : "" })}</span>
@@ -222,7 +226,8 @@ export function renderDesign(proj) {
                 <button type="button" id="btnInteractiveFullscreen" title="${tr("edgeToEdgeFullScreenF")}">${tr("fullScreenWithIcon", { icon: ic("maximize") })}</button>
                 <a href="${esc(m.previewUrl)}" target="_blank" rel="noopener noreferrer" title="${tr("openInNewTab")}">${tr("open")}</a>
               </div>
-              <div class="interactive-wrap" id="interactiveWrap" data-vp="${esc(activeIvp)}">
+              <div class="interactive-wrap" id="interactiveWrap" data-vp="${esc(activeIvp)}"${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>
+                ${decisionTabHtml(stageDecStatus, { id: "designDecisionTab" })}
                 <iframe id="interactiveFrame" class="interactive-frame" title="${esc(item.title)}" src="${esc(m.previewUrl)}" sandbox="allow-scripts allow-forms" loading="eager"></iframe>
               </div>
               ${isFsInteractive ? `<div class="interactive-fs-pill" id="interactiveFsPill" role="toolbar" aria-label="${tr("fullScreenControls")}">
@@ -241,7 +246,7 @@ export function renderDesign(proj) {
                 <button type="button" id="btnExitInteractiveFs" title="${tr("exitFullScreenEscOrF")}">${tr("exit", { icon: ic("minimize") })}</button>
               </div>` : ""}
             </div>`
-          : `<div class="stage-host" id="stageHost"><eyeball-inspector id="designInspector" lang="${getLang()}" chrome="studio"${ui.rec?.active ? ' data-recording="true"' : ""}></eyeball-inspector></div>`)
+          : `<div class="stage-host" id="stageHost"${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>${decisionTabHtml(stageDecStatus, { id: "designDecisionTab" })}<eyeball-inspector id="designInspector" lang="${getLang()}" chrome="studio"${ui.rec?.active ? ' data-recording="true"' : ""}></eyeball-inspector></div>`)
       : isAllUnchangedRegression
         ? `<div class="empty empty-regression-clean">
             <h3>${tr("noRegressionsFound", { first: bCounts.unchanged, second: bCounts.unchanged === 1 ? tr("identicalScreen") : tr("identicalScreensPlural") })}</h3>

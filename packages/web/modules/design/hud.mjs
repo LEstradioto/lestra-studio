@@ -7,6 +7,7 @@ import { t as tr } from "../../core/i18n.mjs";
 /* ── Live HUD Sync (zero re-render on flip/lens/cut/zoom/variant; preserves focus) ── */
 import { announce, currentProject, esc, safeSet, toast, ui } from "../../core/context.mjs";
 import { countBuckets } from "../../ui/filmstrip.mjs";
+import { syncDecisionFrameEl } from "../../ui/decision-frame.mjs";
 import { notifyRecContextChange } from "../../ui/recorder/telemetry.mjs";
 import { unreadHudPillHtml } from "../../ui/review-cards.mjs";
 import { markArenaExplicitLens, toggleArenaBlind, toggleArenaHideEliminated } from "./arena.mjs";
@@ -83,6 +84,15 @@ export function syncDesignHud() {
   if (abSep) abSep.hidden = !showInteractive && !m.hasPair;
   if (!m.evalSignal?.findings?.length && ui.evalExpanded) ui.evalExpanded = false;
   replaceIfChanged("hudDecPill", decisionPillHtml(m.item));
+  const stageDecStatus = isTechCard
+    ? (m.bundle.technicalPolishApproved ? "approved" : "pending")
+    : (m.item.decision || "pending");
+  const frameEl = isTechCard
+    ? document.getElementById("designTechCard")
+    : showInteractive
+      ? document.getElementById("interactiveWrap")
+      : document.getElementById("stageHost");
+  syncDecisionFrameEl(frameEl, stageDecStatus, { tabId: "designDecisionTab" });
   replaceIfChanged("hudUnreadPill", unreadHudPillHtml(m.item, { id: "hudUnreadPill" }));
   const invalidCap = Boolean(!isTechCard && isInvalidCapture(m.item));
   document.querySelectorAll('#designDock [data-dec="approved"], #interactiveFsPill [data-dec="approved"]').forEach((btn) => {

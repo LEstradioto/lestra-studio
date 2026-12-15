@@ -181,6 +181,9 @@
     max-width: none; border: 0; border-radius: 0; box-shadow: none;
     background: var(--bg); padding: 10px 16px 28px;
   }
+  :root:not([data-decision-frame="off"]) .doc-sheet[data-decision-state] {
+    padding-top: 32px;
+  }
   .doc-head { gap: 6px; padding-bottom: 12px; margin-bottom: 14px; }
   .doc-toolbar { min-height: 28px; padding-right: 94px; gap: 6px; }
   .doc-head h1 {

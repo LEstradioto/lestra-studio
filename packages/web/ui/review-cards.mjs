@@ -98,10 +98,16 @@ export function restoreRecPlayers(root, snap) {
       return;
     }
     if (saved.currentTime > 0) {
+      fresh.dataset.restoreTime = String(saved.currentTime);
+      if (!saved.paused) fresh.dataset.restorePlay = "1";
       const seek = () => {
         try {
+          if (fresh.duration === Infinity) return;
           fresh.currentTime = Math.min(saved.currentTime, Number.isFinite(fresh.duration) ? fresh.duration : saved.currentTime);
-          if (!saved.paused) fresh.play().catch(() => {});
+          const shouldPlay = fresh.dataset.restorePlay === "1";
+          delete fresh.dataset.restoreTime;
+          delete fresh.dataset.restorePlay;
+          if (shouldPlay) fresh.play().catch(() => {});
         } catch {}
       };
       if (fresh.readyState >= 1) seek();
@@ -134,7 +140,7 @@ export function recordingsHtml(recs, projId = ui.projectId, { targetType = "", t
   const pendingOnly = [];
   for (const u of uploads) {
     if (u.recId && list.some((r) => r.id === u.recId)) uploadByRecId.set(u.recId, u);
-    else if (!u.recId) pendingOnly.push(u);
+    else pendingOnly.push(u);
   }
   const agentVariant = ui.state?.recordingSettings?.recordingAgentVariant || "optimized";
   const enc = encodeURIComponent;
@@ -161,7 +167,10 @@ export function recordingsHtml(recs, projId = ui.projectId, { targetType = "", t
     const up = uploadByRecId.get(r.id) || null;
     const dur = fmtSec((r.durationMs || 0) / 1000) || "00:00";
     const baseMedia = apiUrl(`/media/${enc(projId)}/recordings/${enc(r.id)}`);
-    const videoFile = r.hasVideo ? (r.rawFile || r.optimizedFile || "") : "";
+    const rawIsUnindexedWebm = Boolean(r.rawFile && /\.webm$/i.test(r.rawFile) && !r.rawSeekable);
+    const videoFile = r.hasVideo
+      ? (rawIsUnindexedWebm && r.optimizedFile ? r.optimizedFile : (r.rawFile || r.optimizedFile || ""))
+      : "";
     const audioFile = !r.hasVideo && r.hasAudio ? (r.rawFile || "") : "";
     const posterUrl = r.keyframeCount > 0 ? `${baseMedia}/frames/kf-01.jpg` : "";
     const videoUrl = videoFile ? `${baseMedia}/${videoFile}?v=${enc(r.updatedAt || "")}` : "";
@@ -199,7 +208,7 @@ export function recordingsHtml(recs, projId = ui.projectId, { targetType = "", t
 
     const transcriptHtml = previewText
       ? `<div class="rec-transcript ${isExpanded ? "" : "clamped"}" data-rec-transcript="${esc(r.id)}">${esc(previewText)}</div>${previewText.length > 130 ? `<button type="button" class="link rec-tx-toggle" data-rec-tx-toggle="${esc(r.id)}">${isExpanded ? tr("showLess") : tr("viewAllAction")}</button>` : ""}`
-      : (isUploading || (r.hasAudio && !r.rawFile && !isUploadErr))
+      : (isUploading || r.transcriptStatus === "pending" || (r.hasAudio && !r.rawFile && !isUploadErr))
         ? `<div class="rec-transcript muted" data-rec-transcript="${esc(r.id)}">${tr("transcribing")}</div>`
         : `<div class="rec-transcript muted" data-rec-transcript="${esc(r.id)}" hidden></div>`;
 

@@ -9,6 +9,7 @@ import {
 import { decisionChange } from "../../core/decisions.mjs";
 import { pushUndo, showUndoBar } from "../../core/undo.mjs";
 import { annotationsHtml } from "../../ui/annotations.mjs";
+import { decisionFrameMeta, decisionTabHtml, syncDecisionFrameEl } from "../../ui/decision-frame.mjs";
 import {
   bindFilmstripInteractions, bindStripDots, bucketFilterShortLabel, clearStripPeekTimer, countBuckets,
   hideFsHoverCard, isStripOpenOrPinned, setBucketFilter, statusRulerHtml, stripDotsHtml, syncStripClasses,
@@ -277,6 +278,11 @@ export function renderTexts(proj) {
       })
     : "";
 
+  const activeDecStatus = active
+    ? (active.group === "reels" ? (active.reelStatus || "draft") : (active.decision || "pending"))
+    : "pending";
+  const decMeta = active ? decisionFrameMeta(activeDecStatus) : null;
+
   return `<section class="dz ${active ? "has-rail" : ""} ${active && ui.textPanelOpen ? "drawer-open" : ""} ${stripOpen ? "strip-open" : ""} ${stripPeek ? "strip-peek" : ""} ${stripPinned ? "strip-pinned" : ""}" id="textStageRoot">
     ${active ? `<div class="hud tl hud-single">
       <button type="button" id="textTitleBtn" class="rev-trigger ${stripOpen ? "on" : ""}" aria-expanded="${stripOpen}" title="${tr("openFilmstripAndFiltersQ", { value: esc(active.title) })}">
@@ -291,7 +297,8 @@ export function renderTexts(proj) {
     ${textRailHtml}
 
     <div class="tstage">
-      ${active ? `<article class="doc-sheet style-${esc(active.style || "editorial")}">
+      ${active ? `<article class="doc-sheet style-${esc(active.style || "editorial")}" id="textDocSheet"${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>
+        ${decisionTabHtml(activeDecStatus, { id: "textDecisionTab" })}
         <div class="doc-head">
           <div class="doc-toolbar">
             <span class="chip"><span class="dot ${bucketOf("texts", active, { proj })}"></span>${esc(active.kindLabel)}</span>
@@ -552,6 +559,51 @@ export function bindTexts(proj, openCommandPalette) {
     else await refreshState();
   });
 
+  const ensureTextNeedsChangesForVoice = async () => {
+    if (!active) return;
+    const isReelScript = active.group === "reels";
+    const cur = isReelScript ? (active.reelStatus || "draft") : (active.decision || "pending");
+    if (isReelScript ? cur !== "draft" : cur !== "pending") return;
+    const targetRef = isReelScript ? active.reelRef : active.docRef;
+    if (!targetRef?.contentHash || !targetRef?.round) return;
+    const field = isReelScript ? "status" : "decision";
+    const url = projPath(proj, `/${isReelScript ? "reels" : "texts"}/${encodeURIComponent(targetRef.id)}`);
+    let res = null;
+    try {
+      res = await send(url, "PATCH", {
+        [field]: "needs_changes",
+        expectedRound: targetRef.round,
+        expectedHash: targetRef.contentHash,
+        expectedDecision: cur,
+      });
+    } catch {
+      // Never force-refresh or interrupt an active voice recording on 409/network conflict.
+      return;
+    }
+    if (!res) return;
+    const change = decisionChange(proj, targetRef, field, "needs_changes");
+    if (isReelScript) {
+      pushReelStatusUndo("texts", change, cur);
+    } else {
+      pushUndo({
+        mode: "texts",
+        undo: async () => {
+          const undone = await change.undo();
+          if (!undone) return false;
+          toast(tr("undoMessage", { value: TEXT_DECISION_LABEL[cur] || cur }));
+          await applyResultState(undone);
+        },
+      });
+    }
+    if (res?.state) applyState(res.state, { force: false });
+    const adjBtn = document.getElementById("btnTextAdjust");
+    if (adjBtn) {
+      adjBtn.classList.add("on");
+      adjBtn.setAttribute("aria-pressed", "true");
+    }
+    syncDecisionFrameEl(document.getElementById("textDocSheet"), "needs_changes", { tabId: "textDecisionTab" });
+  };
+
   const bodyEl = document.getElementById("textDocBody");
   const vaEl = document.getElementById("textDocVa");
   if (active && bodyEl && vaEl) {
@@ -565,6 +617,7 @@ export function bindTexts(proj, openCommandPalette) {
       rawBody: active.body || "",
       annotations: anns,
       sourceMeta: { sourceThreadId: active.sourceThreadId || "", callbackUrl: active.callbackUrl || "" },
+      onStartVoice: () => { ensureTextNeedsChangesForVoice(); },
     });
   }
 }

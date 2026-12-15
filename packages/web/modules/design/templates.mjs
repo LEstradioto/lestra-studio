@@ -504,7 +504,7 @@ export function drawerHtml(m) {
           <span id="designVoiceStatus" style="font-size:11px;color:var(--green)" hidden></span>
           ${ui.pendingPin ? `<span class="chip" style="color:var(--amber)">${ic("pin")} ${Math.round(ui.pendingPin.x * 100)}%, ${Math.round(ui.pendingPin.y * 100)}% <button type="button" id="btnDropPin" class="link" aria-label="${tr("removePin")}">✕</button></span>` : ""}
           <span style="flex:1"></span>
-          <button id="btnDictateDesignNote" class="btn" type="button" style="height:26px;padding:0 9px;font-size:12px" title="${tr("startStopVoiceRecordingGOrM")}">${tr("record", { icon: ic("mic") })}</button>
+          <button id="btnDictateDesignNote" class="btn ${ui.recording ? "rec" : ""}" type="button" style="height:26px;padding:0 9px;font-size:12px" title="${tr("startStopVoiceRecordingGOrM")}">${tr("record", { icon: ic("mic") })}</button>
         </div>
         <textarea id="designComment" data-item-key="${esc(scopeKey)}" data-draft-key="${esc(draftKey)}" class="field" placeholder="${tr("typeOrRecordByVoiceSavesAs")}">${esc(draft)}</textarea>
         <div style="display:flex;gap:6px;align-items:center">

@@ -93,21 +93,35 @@ function normalizeVideoDiff(diff, dir) {
   };
 }
 
+const videoHashCache = new Map();
+
+function videoFileDigest(file) {
+  const st = fs.statSync(file);
+  const cached = videoHashCache.get(file);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+    return cached.digest;
+  }
+  const hash = createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let bytes;
+    while ((bytes = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, bytes));
+  } finally {
+    fs.closeSync(fd);
+  }
+  const digest = hash.digest("hex");
+  if (videoHashCache.size > 512) videoHashCache.clear();
+  videoHashCache.set(file, { size: st.size, mtimeMs: st.mtimeMs, digest });
+  return digest;
+}
+
 function reelHash(reel, rendersDir) {
   function videoHash(ref) {
     if (!ref) return null;
     const file = renderFile(rendersDir, ref);
     if (!file) return ["ref", ref];
-    const hash = createHash("sha256");
-    const fd = fs.openSync(file, "r");
-    try {
-      const buf = Buffer.allocUnsafe(256 * 1024);
-      let bytes;
-      while ((bytes = fs.readSync(fd, buf)) > 0) hash.update(buf.subarray(0, bytes));
-    } finally {
-      fs.closeSync(fd);
-    }
-    return ["file", hash.digest("hex")];
+    return ["file", videoFileDigest(file)];
   }
   return createHash("sha256").update(JSON.stringify([
     reel.title, reel.script || "", videoHash(reel.draftVideo), videoHash(reel.finalVideo),
@@ -153,7 +167,7 @@ export function listReels(projectId, rootDir = PROJECTS_DIR) {
     const fullText = [r.title, r.hook, r.script, ...(r.scenes || []).map((s) => `${s.headline || ""} ${s.caption || ""}`)].join(" ");
     return {
       ...r, ...reelTracking(r),
-      contentHash: r.contentHash ?? reelHash(r, rendersDir),
+      contentHash: reelHash(r, rendersDir),
       draftReady: Boolean(draftPath),
       draftSig,
       thumbReady: Boolean(renderFile(rendersDir, r.thumbnail)),
@@ -213,7 +227,7 @@ function writeReel(projectId, input, dir, rootDir, humanEdit = false) {
   if (humanEdit) assertReviewedContent(prev, next.contentHash, prev.status ?? "draft", input);
   const contentChanged = idx >= 0 && next.contentHash !== (prev.approvedHash || prev.contentHash);
   const changed = contentChanged && !humanEdit;
-  const revoked = contentChanged && APPROVED.has(prev.status);
+  const revoked = changed && APPROVED.has(prev.status);
   const staleRetry = !humanEdit && prev.staleDecision && APPROVED.has(status);
   if (revoked || staleRetry) next.status = "draft";
   next.staleDecision = revoked ? prev.status : humanEdit && input.status ? null : prev.staleDecision ?? null;

@@ -13,25 +13,62 @@ import { openHistoryModal } from "../../ui/history.mjs";
 import { ic } from "../../ui/icons.mjs";
 import { attachTextVoiceAnnotations } from "../../ui/text-annotations.mjs";
 import { bindToolRailTrigger, setToolsOpen } from "../../ui/tool-rail.mjs";
+import { getHoldPlaybackRate } from "../../ui/video-hold-speed.mjs";
 import {
   applyReelCompareUi, reelCompare, scheduleReelDiffRender, syncPrevPlayerTime, syncReelHeatBarWidth,
   syncReelHeatPlayhead,
 } from "./compare.mjs";
 import { closeFrameAnnotator, openReelFrameAnnotator } from "./frame-annotator.mjs";
 import {
-  ensureReelLiveNoteBound, finalizeReelLiveNote, flushActiveReelNoteAutoSave, focusReelNoteOnPause,
-  openReelLiveNoteTimePin, reelLiveNote, reelPause, scheduleReelNoteAutoSave, setReelDrawer,
-  startReelVoiceDictation, syncReelLiveTimeChip,
+  ensureReelLiveNoteBound, finalizeReelLiveNote, flushActiveReelNoteAutoSave, flushPendingReelStateIfSafe,
+  openReelLiveNoteTimePin, reelLiveNote, scheduleReelNoteAutoSave, setReelDrawer, syncReelLiveTimeChip,
 } from "./live-note.mjs";
 import {
-  openReelLiveNoteForAdjust, cycleReelSpeed, decideReel, filteredReels, gotoReel, seekReel, stepReelFrame,
-  toggleReelPlay,
+  openReelLiveNoteForAdjust, cycleReelSpeed, decideReel, filteredReels, gotoReel, seekReel,
+  startReelVoiceDictationWithAdjust, stepReelFrame, toggleReelPlay,
 } from "./playback.mjs";
 import { buildReelStripFramesHtml, classifyVideoAspect, mediaRel, reelAspectCache } from "./view.mjs";
 
 let reelResizeBound = false;
+let reelPointerBound = false;
+let reelPointerDown = false;
+let pendingBlurFlush = false;
+
+function ensureReelPointerTracking() {
+  if (reelPointerBound) return;
+  reelPointerBound = true;
+  document.addEventListener("pointerdown", () => { reelPointerDown = true; }, true);
+  const onRelease = () => {
+    reelPointerDown = false;
+    if (pendingBlurFlush) {
+      pendingBlurFlush = false;
+      setTimeout(() => {
+        if (document.activeElement?.id !== "reelNoteInput") {
+          flushPendingReelStateIfSafe();
+        }
+      }, 0);
+    }
+  };
+  window.addEventListener("pointerup", onRelease, true);
+  window.addEventListener("pointercancel", onRelease, true);
+}
+
+function scheduleBlurPendingFlush() {
+  const run = () => {
+    pendingBlurFlush = false;
+    if (document.activeElement?.id !== "reelNoteInput") {
+      flushPendingReelStateIfSafe();
+    }
+  };
+  if (reelPointerDown) {
+    pendingBlurFlush = true;
+    return;
+  }
+  setTimeout(run, 0);
+}
 
 export function bindReels(proj) {
+  ensureReelPointerTracking();
   const main = document.getElementById("main");
   const media = (f) => mediaRel(proj.id, f);
   const toggleReelStrip = (e) => { e?.stopPropagation?.(); toggleModeStrip("reels"); };
@@ -56,7 +93,7 @@ export function bindReels(proj) {
       return `<div class="fhc-reel-row">
         ${r.thumbReady ? `<div class="fhc-poster"><img src="${media(r.thumbnail)}" alt=""></div>` : ""}
         <div class="fhc-meta">
-          <div class="fhc-sub"><span class="dot ${bkt}"></span><span>${esc(STATUS_LABEL[r.status] || r.status)}</span><span>· ${r.durationSec || 30}s</span>${r.unread ? `<span style="color:var(--st-unread)">${tr("rNew", { value: r.round || 1 })}</span>` : ""}</div>
+          <div class="fhc-sub"><span class="dot ${bkt}"></span><span class="mono">${esc(r.id)}</span><span>· ${esc(STATUS_LABEL[r.status] || r.status)}</span><span>· ${r.durationSec || 30}s</span>${r.unread ? `<span style="color:var(--st-unread)">${tr("rNew", { value: r.round || 1 })}</span>` : ""}</div>
           <div class="fhc-title">${esc(r.title)}</div>
           ${r.hook ? `<div class="fhc-desc">${esc(r.hook)}</div>` : ""}
           ${nAnns ? `<div class="fhc-sub" style="color:var(--st-warn)">${trCount("openNote", { count: nAnns })}</div>` : ""}
@@ -182,9 +219,9 @@ export function bindReels(proj) {
       }
       requestAnimationFrame(syncReelHeatBarWidth);
     };
-    pv.playbackRate = ui.reelSpeed;
+    pv.playbackRate = getHoldPlaybackRate(pv) ?? ui.reelSpeed;
     pv.onloadedmetadata = () => {
-      pv.playbackRate = ui.reelSpeed;
+      pv.playbackRate = getHoldPlaybackRate(pv) ?? ui.reelSpeed;
       applyVideoAspect();
       syncReelHeatPlayhead();
       if (reelCompare.mode === "diff") scheduleReelDiffRender();
@@ -203,8 +240,7 @@ export function bindReels(proj) {
       }
     };
     pv.onplay = () => {
-      pv.playbackRate = ui.reelSpeed;
-      reelPause.drawerOpenedByPause = false;
+      pv.playbackRate = getHoldPlaybackRate(pv) ?? ui.reelSpeed;
       if (reelLiveNote.annId) finalizeReelLiveNote({ clearInput: true });
       const activeTa = document.getElementById("reelNoteInput");
       if (activeTa && document.activeElement === activeTa) activeTa.blur();
@@ -222,14 +258,6 @@ export function bindReels(proj) {
       if (prevV && reelCompare.mode !== "after") {
         syncPrevPlayerTime(pv.currentTime || 0, { force: true });
         if (reelCompare.mode === "diff") scheduleReelDiffRender();
-      }
-      const skipAutoNote = reelPause.suppressNextAutoNote;
-      if (skipAutoNote) {
-        reelPause.suppressNextAutoNote = false;
-        clearTimeout(reelPause.suppressTimer);
-      }
-      if (!skipAutoNote && !pv.seeking && !pv.ended && !ui.rec?.active && ui.mode === "reels") {
-        focusReelNoteOnPause(pv);
       }
     };
     pv.onseeking = () => {
@@ -502,13 +530,17 @@ export function bindReels(proj) {
       scheduleReelNoteAutoSave(e.target.value);
     };
     noteTa.onblur = () => {
-      if (noteTa.dataset.preservingDom) return;
-      flushActiveReelNoteAutoSave();
+      if (noteTa.dataset.preservingDom || noteTa.dataset.finalizingBlur) return;
+      const flushed = flushActiveReelNoteAutoSave();
+      if (!flushed) scheduleBlurPendingFlush();
     };
     noteTa.onkeydown = (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        finalizeReelLiveNote({ clearInput: true });
+        const hadContent = Boolean(noteTa.value.trim() || reelLiveNote.created || reelLiveNote.dirty);
+        if (!hadContent) return;
+        finalizeReelLiveNote({ clearInput: true, blur: true });
         toast(tr("noteDoneReadyForTheNext"));
       }
     };
@@ -517,8 +549,8 @@ export function bindReels(proj) {
     finalizeReelLiveNote({ clearInput: true });
     document.getElementById("reelNoteInput")?.focus();
   });
-  document.getElementById("btnVoiceReel")?.addEventListener("click", () => startReelVoiceDictation());
-  document.getElementById("btnDictateReelNote")?.addEventListener("click", () => startReelVoiceDictation());
+  document.getElementById("btnVoiceReel")?.addEventListener("click", () => startReelVoiceDictationWithAdjust());
+  document.getElementById("btnDictateReelNote")?.addEventListener("click", () => startReelVoiceDictationWithAdjust());
   document.getElementById("btnReelAnnotateFrame")?.addEventListener("click", () => openReelFrameAnnotator());
   document.getElementById("btnReelAdjust")?.addEventListener("click", () => openReelLiveNoteForAdjust().catch((e) => toast(e.message)));
   document.getElementById("btnReelTimePin")?.addEventListener("click", (e) => {

@@ -26,7 +26,7 @@ export async function transcribeAudioBuffer(config, audioBuf, rawMime, { timesta
       const up = await fetch(`${sttUrl}/v1/audio/transcriptions`, {
         method: "POST",
         body: form,
-        signal: AbortSignal.timeout(timestamps ? 90000 : 25000),
+        signal: AbortSignal.timeout(timestamps ? 180000 : 25000),
       });
       if (up.ok) {
         const data = await up.json().catch(() => ({}));
@@ -45,7 +45,7 @@ export async function transcribeAudioBuffer(config, audioBuf, rawMime, { timesta
         method: "POST",
         headers: { "Content-Type": mime },
         body: audioBuf,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(timestamps ? 90000 : 8000),
       });
       if (up.ok) {
         const data = await up.json().catch(() => ({}));

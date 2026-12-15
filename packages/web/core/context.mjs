@@ -332,6 +332,7 @@ export const ui = {
   lightboxOpen: false,
   frameAnnotating: false,
   singleKeyShortcuts: safeGet("ls_single_keys", "1") !== "0",
+  decisionFrame: safeGet("ls_decision_frame", "1") !== "0",
   pinMode: false,
   pendingPin: null,
   drawerOpen: sessionStore.drawerOpen,
@@ -393,7 +394,11 @@ export function esc(s) {
 export function fmtSec(sec) {
   if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "";
   const s = Math.max(0, Math.floor(Number(sec)));
-  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
 export function toast(msg) {
   const el = document.getElementById("toast");

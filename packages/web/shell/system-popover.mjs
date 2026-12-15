@@ -1,3 +1,4 @@
+import { applyDecisionFrame } from "./appearance.mjs";
 import { applyState, renderAll } from "../core/runtime.mjs";
 import { getLang, queryLanguage, setLang, t as tr } from "../core/i18n.mjs";
 // System popover: HQ data, server status, update channel and recording settings.
@@ -295,6 +296,12 @@ export function renderSysPop() {
           ${["en", "pt-BR"].map(lang => `<button type="button" data-lang="${lang}" aria-pressed="${lang === getLang()}" class="${lang === getLang() ? "on" : ""}" ${runtime.savingLanguage ? "disabled" : ""}>${lang.toUpperCase()}</button>`).join("")}
         </div>
       </div>
+      <div class="sys-row">
+        <span class="sys-row-lbl" id="sysDecisionFrameLabel">${tr("decisionHighlightOnStage")}</span>
+        <button type="button" role="switch" aria-checked="${ui.decisionFrame}" class="sys-switch ${ui.decisionFrame ? "on" : ""}" id="btnSysDecisionFrame" aria-labelledby="sysDecisionFrameLabel">
+          <span class="sys-switch-knob" aria-hidden="true"></span>
+        </button>
+      </div>
     </div>
     <div class="sys-sec">
       <div class="sys-sec-head">
@@ -400,6 +407,11 @@ export function renderSysPop() {
 
   pop.querySelectorAll("[data-lang]").forEach(btn => {
     btn.onclick = () => switchLanguage(btn.dataset.lang);
+  });
+  pop.querySelector("#btnSysDecisionFrame")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    applyDecisionFrame(!ui.decisionFrame);
+    renderSysPop();
   });
   pop.querySelectorAll("[data-sys-copy]").forEach((btn) => {
     btn.onclick = (e) => {

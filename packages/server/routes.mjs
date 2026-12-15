@@ -16,7 +16,9 @@ import { cleanupResolvedTexts, deleteText, setTextLifecycle, setTextSeen, update
 import { applyReframe, generateReframe, undoReframe } from "../core/reframe.mjs";
 import { sendJson, readJsonBody, readBody } from "./http.mjs";
 import { audioExtFromMime } from "./stt.mjs";
-import { uploadRecording } from "./upload.mjs";
+import {
+  checkpointRecordingRoute, finalizeRecordingRoute, uploadRecording, uploadRecordingChunk,
+} from "./upload.mjs";
 import { notifyAgent } from "./notify.mjs";
 
 export async function projectRoute(req, res, url, projectId, sub, context) {
@@ -60,26 +62,34 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
     return sendJson(res, 200, { recordings: listRecordings(projectId, Object.fromEntries(url.searchParams), projectsDir) });
   }
   if (sub === "/recordings" && req.method === "POST") {
-    const recording = createRecording(projectId, await readJsonBody(req, 72 * 1024 * 1024), projectsDir, currentRecordingSettings());
+    const body = await readJsonBody(req, 80 * 1024 * 1024);
+    const recording = createRecording(projectId, body, projectsDir, currentRecordingSettings());
+    if (recording.inProgress) {
+      return sendJson(res, 201, { ok: true, recording, state: broadcast("recording_started") });
+    }
     const { agentPacket } = getRecording(projectId, recording.id, projectsDir);
     activity("recording_created", "Recording created", recording);
     return sendJson(res, 201, { ok: true, recording, agentPacket, state: broadcast("recording_created") });
   }
-  const rec = /^\/recordings\/([^/]+)(\/media)?$/.exec(sub);
+  const rec = /^\/recordings\/([^/]+)(\/media\/chunk|\/media|\/checkpoint|\/finalize)?$/.exec(sub);
   if (rec) {
     const id = decodeURIComponent(rec[1]);
-    if (rec[2] && req.method === "POST") return await uploadRecording(req, res, projectId, id, context);
-    if (!rec[2] && req.method === "GET") {
+    const action = rec[2] || "";
+    if (action === "/media/chunk" && req.method === "POST") return await uploadRecordingChunk(req, res, projectId, id, context);
+    if (action === "/media" && req.method === "POST") return await uploadRecording(req, res, projectId, id, context);
+    if (action === "/checkpoint" && req.method === "POST") return await checkpointRecordingRoute(req, res, projectId, id, context);
+    if (action === "/finalize" && req.method === "POST") return await finalizeRecordingRoute(req, res, projectId, id, context);
+    if (!action && req.method === "GET") {
       const { meta, agentPacket } = getRecording(projectId, id, projectsDir);
       return sendJson(res, 200, { ok: true, recording: meta, meta, agentPacket });
     }
-    if (!rec[2] && req.method === "PATCH") {
+    if (!action && req.method === "PATCH") {
       const patch = await readJsonBody(req);
       const recording = patchRecording(projectId, id, patch, projectsDir, { agentVariant: currentRecordingSettings().recordingAgentVariant });
       if (recording.status === "resolved" && recording.projectId === projectId) activity("recording_resolved", "Recording resolved", recording, { restoreKind: "recording", restoreId: id });
       return sendJson(res, 200, { ok: true, recording, state: broadcast("recording_updated") });
     }
-    if (!rec[2] && req.method === "DELETE") {
+    if (!action && req.method === "DELETE") {
       deleteRecording(projectId, id, projectsDir);
       activity("recording_deleted", "Recording deleted", { targetType: "recording", targetId: id });
       return sendJson(res, 200, { ok: true, id, state: broadcast("recording_deleted") });

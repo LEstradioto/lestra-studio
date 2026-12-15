@@ -60,6 +60,61 @@ export function readBody(req, limitBytes = 20 * 1024 * 1024) {
   });
 }
 
+export function streamRequestToFile(req, destPath, limitBytes, { limitCode } = {}) {
+  return new Promise((resolve, reject) => {
+    let total = 0;
+    let settled = false;
+    let opened = false;
+    let finished = false;
+    const ws = fs.createWriteStream(destPath, { flags: "wx", mode: 0o600 });
+    ws.on("open", () => { opened = true; });
+    const cleanupAndReject = (err) => {
+      const done = () => {
+        if (opened) fs.rmSync(destPath, { force: true });
+        reject(err);
+      };
+      if (ws.closed || ws.destroyed) done();
+      else {
+        ws.once("close", done);
+        ws.destroy();
+      }
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      cleanupAndReject(err);
+    };
+    ws.on("error", fail);
+    req.on("error", fail);
+    req.on("aborted", () => fail(Object.assign(new Error("Upload aborted"), { statusCode: 499 })));
+    req.on("data", (chunk) => {
+      if (settled) return;
+      total += chunk.length;
+      if (total > limitBytes) {
+        fail(Object.assign(new Error("Payload too large"), { statusCode: 413, ...(limitCode ? { code: limitCode } : {}) }));
+        return;
+      }
+      if (!ws.write(chunk)) req.pause();
+    });
+    ws.on("drain", () => {
+      if (!settled) req.resume();
+    });
+    req.on("end", () => {
+      if (settled) return;
+      ws.end();
+    });
+    ws.on("finish", () => {
+      finished = true;
+    });
+    ws.on("close", () => {
+      if (settled || !finished) return;
+      settled = true;
+      resolve({ bytes: total });
+    });
+  });
+}
+
 function requireJson(req) {
   const mime = (req.headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase();
   if (mime !== "application/json") {
@@ -84,7 +139,7 @@ export function guardApiRequest(req, pathname, config) {
     if (!allowed.has(origin)) throw Object.assign(new Error("Cross-origin request blocked"), { statusCode: 403 });
   }
   const binary = req.method === "POST" && (pathname === "/api/voice/transcribe" ||
-    /^\/api\/projects\/[^/]+\/(annotations\/voice|recordings\/[^/]+\/media)$/.test(pathname));
+    /^\/api\/projects\/[^/]+\/(annotations\/voice|recordings\/[^/]+\/media(?:\/chunk)?)$/.test(pathname));
   if (!binary) return requireJson(req);
   if (!/^(audio|video)\/[\w.+-]+(?:;|$)/i.test(req.headers["content-type"] || "")) {
     throw Object.assign(new Error("Expected audio or video media"), { statusCode: 415 });

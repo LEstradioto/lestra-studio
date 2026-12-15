@@ -115,6 +115,10 @@ export function saveBundleDecision(projectId, bundleId, itemId, patch, rootDir =
       comment: "",
     };
     const isStale = Boolean(staleDecision(prev, tracking, pairHash, prev.variant));
+    const effectivePrevStatus = isStale ? "pending" : (prev.status || "pending");
+    if (patch.expectedDecision !== undefined && effectivePrevStatus !== patch.expectedDecision) {
+      throw Object.assign(new Error("This decision changed. Reload before deciding."), { statusCode: 409, code: "STALE_ITEM" });
+    }
     const statusProvided = patch.status !== undefined;
     // Refuse to bind a stale approval/rejection without an explicit matching hash (protects against stale autosaves/tabs).
     if (

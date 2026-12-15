@@ -16,6 +16,7 @@ import { createThumbnailer, isRasterImagePath } from "./thumbnails.mjs";
 import { createState } from "./state.mjs";
 import { transcribeAudioBuffer as transcribe } from "./stt.mjs";
 import { projectRoute } from "./routes.mjs";
+import { recoverStaleRecordingsInBackground } from "./upload.mjs";
 
 const exec = promisify(execFile);
 
@@ -223,6 +224,12 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
   });
 
   state.attach(server);
+  try { recoverStaleRecordingsInBackground(context); } catch {}
+  const recoveryTimer = setInterval(() => {
+    try { recoverStaleRecordingsInBackground(context); } catch {}
+  }, 60_000);
+  recoveryTimer.unref?.();
+  server.on("close", () => clearInterval(recoveryTimer));
   return { server, broadcast, buildFullState };
 }
 

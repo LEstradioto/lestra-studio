@@ -6,7 +6,7 @@ export function setSession(next) {
   session = next;
 }
 
-const MAX_EVENTS = 20000;
+const MAX_EVENTS = 100_000;
 
 export function nowMs() {
   return session ? Math.max(0, Math.round(performance.now() - session.startPerf)) : 0;
@@ -48,6 +48,7 @@ export function compactContextSnapshot(ctx) {
 
 export function pushEvent(ev) {
   if (!session || !ev || typeof ev.type !== "string") return;
-  if (session.events.length >= MAX_EVENTS) return;
+  if ((session.capturedEventCount || 0) >= MAX_EVENTS) return;
+  session.capturedEventCount = (session.capturedEventCount || 0) + 1;
   session.events.push({ ...ev, tMs: Number.isFinite(ev.tMs) ? Math.max(0, Math.round(ev.tMs)) : nowMs() });
 }

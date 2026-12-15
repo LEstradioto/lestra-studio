@@ -10,7 +10,7 @@ import { createStudioServer } from "../packages/server/server.mjs";
 import { createProject } from "../packages/core/projects.mjs";
 import { addAnnotation, deleteAnnotation, listAnnotations, resolveAnnotation } from "../packages/core/annotations.mjs";
 import { importBundle, saveBundleDecision } from "../packages/core/bundles.mjs";
-import { updateReelStatus, upsertReel } from "../packages/core/reels.mjs";
+import { listReels, updateReelStatus, upsertReel } from "../packages/core/reels.mjs";
 import { updateTextDecision, upsertText } from "../packages/core/texts.mjs";
 import { createRecording, getRecordingMeta, saveRecordingMedia, updateRecording } from "../packages/core/recordings.mjs";
 import { settleProject } from "../packages/core/settle.mjs";
@@ -252,4 +252,26 @@ test("a stale reel tab cannot approve replacement video bytes before the next im
   assert.throws(() => updateReelStatus("demo", reel.id, {
     expectedHash: reel.contentHash, expectedRound: reel.round, status: "approved_draft",
   }, root), { code: "STALE_CONTENT", statusCode: 409 });
+
+  // After refreshing state, listReels returns the live byte hash so the reviewer can decide without a permanent 409 loop
+  const refreshed = listReels("demo", root).find(r => r.id === reel.id);
+  assert.notEqual(refreshed.contentHash, reel.contentHash);
+  const approved = updateReelStatus("demo", reel.id, {
+    expectedHash: refreshed.contentHash, expectedRound: refreshed.round, status: "approved_draft",
+  }, root);
+  assert.equal(approved.status, "approved_draft");
+  assert.equal(approved.approvedHash, refreshed.contentHash);
+
+  // Legacy catalog.json entries whose stored contentHash predates video byte hashing can still be discarded cleanly
+  const catalogPath = path.join(project.dataDir, "reels", "catalog.json");
+  const catalog = JSON.parse(fs.readFileSync(catalogPath, "utf8"));
+  catalog.items[0].contentHash = "legacy-pre-byte-hash";
+  catalog.items[0].approvedHash = null;
+  fs.writeFileSync(catalogPath, JSON.stringify(catalog, null, 2));
+  const liveAfterLegacy = listReels("demo", root).find(r => r.id === reel.id);
+  assert.equal(liveAfterLegacy.contentHash, refreshed.contentHash);
+  const discarded = updateReelStatus("demo", reel.id, {
+    expectedHash: liveAfterLegacy.contentHash, expectedRound: liveAfterLegacy.round, status: "discarded",
+  }, root);
+  assert.equal(discarded.status, "discarded");
 });

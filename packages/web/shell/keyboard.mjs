@@ -21,11 +21,11 @@ import {
   closeFrameAnnotator, saveFrameAnnotator, undoFrameAnnotatorStroke,
 } from "../modules/reels/frame-annotator.mjs";
 import {
-  escapeReelNoteToVideo, openReelLiveNoteTimePin, setReelDrawer, startReelVoiceDictation,
+  escapeReelNoteToVideo, openReelLiveNoteTimePin, setReelDrawer,
 } from "../modules/reels/live-note.mjs";
 import {
-  openReelLiveNoteForAdjust, decideReel, gotoReel, gotoReelEdge, jumpReelTimeNote, seekReel, stepReelFrame,
-  toggleReelPlay,
+  openReelLiveNoteForAdjust, decideReel, gotoReel, gotoReelEdge, jumpReelTimeNote, seekReel,
+  startReelVoiceDictationWithAdjust, stepReelFrame, toggleReelPlay,
 } from "../modules/reels/playback.mjs";
 import { decideText, gotoTextDoc, gotoTextDocEdge, setTextDrawer } from "../modules/texts/view.mjs";
 import { closeFrameLightbox } from "../ui/annotations.mjs";
@@ -174,9 +174,9 @@ export function bindKeyboard() {
       active?.closest?.('video, audio, button, a, [role="slider"], [role="radiogroup"], [role="toolbar"], [role="listbox"], [role="combobox"], .eb-mosaic-pane, .eb-band-mark, .drawer, .pop, .more-pop')
     );
 
-    // Ignore key-repeat for hold-to-peek Space, hold-to-loupe Z, decision keys, and recording hotkeys
+    // Ignore key-repeat for hold-to-peek Space, hold-to-loupe Z, decision keys, Enter note trigger, and recording hotkeys
     const kl = e.key.toLowerCase();
-    if (!isTyping && !e.metaKey && !e.ctrlKey && !e.altKey && e.repeat && (e.key === " " || kl === "z" || kl === "a" || kl === "c" || kl === "r" || kl === "n" || kl === "u" || kl === "t" || kl === "m")) {
+    if (!isTyping && !e.metaKey && !e.ctrlKey && !e.altKey && e.repeat && (e.key === " " || e.key === "Enter" || kl === "z" || kl === "a" || kl === "c" || kl === "r" || kl === "n" || kl === "u" || kl === "t" || kl === "m")) {
       e.preventDefault();
       return;
     }
@@ -191,6 +191,10 @@ export function bindKeyboard() {
       isRecording: ui.rec.active,
     }, runtime.eyeballMod?.resolveShortcut);
     if (!act) return;
+    if (e.repeat && act.action === "voice-dictate") {
+      e.preventDefault();
+      return;
+    }
 
     // Any key stops active Auto-Panic (WCAG 2.3.1 / Fable spec) except parameter adjustment ,/.
     if (ui.mode === "design" && ui.autoPanicActive && act.action !== "adjust-param" && act.action !== "toggle-auto-panic") {
@@ -292,7 +296,7 @@ export function bindKeyboard() {
         case "voice-dictate":
           if (ui.mode === "reels") {
             if (ui.reelTab === "script" && runtime.activeVaActionBridge?.hasDraft?.()) runtime.activeVaActionBridge.startVoice();
-            else startReelVoiceDictation();
+            else startReelVoiceDictationWithAdjust();
           } else if (ui.mode === "texts") {
             runtime.activeVaActionBridge?.startVoice?.();
           }

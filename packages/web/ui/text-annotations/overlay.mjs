@@ -285,7 +285,8 @@ export function renderOverlay(session) {
     });
     vaNoteTa.addEventListener("blur", () => session.flushVaTextNote());
     vaNoteTa.addEventListener("keydown", (ev) => {
-      if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+      if (ev.isComposing || ev.keyCode === 229) return;
+      if (ev.key === "Enter" && !ev.shiftKey && !ev.altKey) {
         ev.preventDefault();
         ev.stopPropagation();
         session.closeDraftAndRestore();
@@ -308,6 +309,10 @@ export function renderOverlay(session) {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!session.draft || !document.contains(session.rootEl) || ui.rec?.active || ui.rec?.starting) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       const mimeType = pickAudioMime();
       const mr = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
       const chunks = [];
@@ -374,6 +379,7 @@ export function renderOverlay(session) {
       }, 500);
       mr.start(250);
       renderOverlay(session);
+      session.onStartVoice?.();
     } catch (err) {
       ui.recording = false;
       toast(tr("microphoneBlocked", { value: err?.name || tr("checkPermissions") }));

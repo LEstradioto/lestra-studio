@@ -1,412 +1,39 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { isDeepStrictEqual, promisify } from "node:util";
+import { promisify } from "node:util";
 import { listProjects, projectDataDir, projectDir, withProjectFileLock } from "./projects.mjs";
 import {
   PROJECTS_DIR, assertSafeSegment, ensureDir, loadStudioConfig, newId,
-  readJsonLines, resolveInside, writeJsonAtomic, writeJsonLinesAtomic,
+  resolveInside, writeJsonAtomic, writeJsonLinesAtomic,
 } from "./storage.mjs";
+import {
+  bounded, buildAgentPacket, cleanTelemetryEvents, ms, normalizedTranscript,
+  object, preferredMedia, text,
+} from "./recordings-packet.mjs";
+import {
+  appendVerifiedChunk, assertNotTruncated, atomicFile, checkedPath as checked, copyFdToAtomicFile,
+  hashBatchPayload, inspectChunkSource, openVerifiedRegularFile, prepareFrame, readTimelineLines,
+  reconcileFileOffset, serializeEventsJsonl, writePreparedFrames, writePreparedTripletAtomic,
+} from "./recordings-io.mjs";
+
+export { buildAgentPacket, cleanTelemetryEvents };
 
 const exec = promisify(execFile);
 const MiB = 1024 * 1024;
-const assetKeys = ["projectId", "projectName", "mode", "targetType", "targetId", "bundleId", "title", "assetType", "assetPath", "itemId", "variant", "lens", "videoTimeSec"];
-const coordinateKeys = new Set(["x", "y", "x1", "x2", "y1", "y2", "nx", "ny"]);
-const text = (value, max = 512) => typeof value === "string" ? value.slice(0, max) : "";
-const ms = value => Number.isFinite(Number(value)) ? Math.max(0, Math.round(Number(value))) : 0;
-const object = value => value && typeof value === "object" && !Array.isArray(value);
 
-function bounded(value, key = "", depth = 0, inBox = false, parentKey = "") {
-  if (typeof value === "string") return text(value);
-  if (typeof value === "number" && parentKey !== "pan" && (coordinateKeys.has(key) || inBox && ["width", "height", "w", "h"].includes(key))) {
-    return Math.round(Math.min(1, Math.max(0, value)) * 1000) / 1000;
-  }
-  if (value === null || typeof value !== "object") return value;
-  if (depth > 5) return null;
-  if (Array.isArray(value)) return value.slice(0, 128).map(v => bounded(v, key, depth + 1, inBox, parentKey));
-  return Object.fromEntries(Object.entries(value).slice(0, 64).map(([k, v]) => [
-    k.slice(0, 128), bounded(v, k, depth + 1, inBox || k === "bbox", key),
-  ]));
-}
+export const MAX_RECORDING_DURATION_MS = 2 * 60 * 60 * 1000; // 2 hours generous safety ceiling
+export const MAX_RECORDING_MEDIA_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB generous disk safety ceiling
+export const MAX_MEDIA_CHUNK_BYTES = 32 * 1024 * 1024; // 32 MiB per incremental media chunk
+export const MAX_TIMELINE_BYTES = 32 * 1024 * 1024; // 32 MiB cumulative telemetry budget
+export const MAX_RECORDING_KEYFRAMES = 200;
+export const MAX_RECORDING_EVENTS = 100_000;
+export const STALE_RECORDING_MS = 2 * 60 * 1000; // 2 min silent heartbeat before crash recovery
+export const CLOSING_GRACE_MS = 5 * 1000; // 5 s grace window after pagehide closing intent
 
-export function cleanTelemetryEvents(events) {
-  const result = [];
-  let previousContext;
-  let previousTime;
-  for (const raw of [...events].filter(e => object(e) && typeof e.type === "string").sort((a, b) => ms(a.tMs) - ms(b.tMs))) {
-    const event = { ...bounded(raw), tMs: ms(raw.tMs) };
-    const prev = result.at(-1);
-    if (event.type === "context_change") {
-      const { tMs, seq, ...context } = event;
-      const duplicate = tMs - previousTime <= 250 && isDeepStrictEqual(context, previousContext);
-      previousContext = context;
-      previousTime = tMs;
-      if (duplicate) continue;
-    } else {
-      previousContext = undefined;
-    }
-    if (event.type === "pointermove" && prev?.type === "pointermove" && event.tMs - prev.tMs < 250 &&
-        Math.hypot((event.x ?? 0) - (prev.x ?? 0), (event.y ?? 0) - (prev.y ?? 0)) < 0.08) continue;
-    result.push(event);
-  }
-  return result;
-}
-
-function normalizedTranscript(value = {}) {
-  const segments = Array.isArray(value?.segments) ? value.segments.map(s => ({
-    startMs: ms(s?.startMs ?? s?.start * 1000),
-    endMs: ms(s?.endMs ?? s?.end * 1000),
-    text: text(s?.text, 16000).trim(),
-  })).filter(s => s.text).sort((a, b) => a.startMs - b.startMs) : [];
-  return {
-    text: text(typeof value === "string" ? value : value?.text, 1000000) || segments.map(s => s.text).join(" "),
-    provider: text(value?.provider, 128), segments,
-  };
-}
-
-function preferredMedia(meta, variant) {
-  if (variant === "raw") return meta.rawFile || (meta.optimizationStatus === "ready" ? meta.optimizedFile : null);
-  return meta.optimizationStatus === "ready" ? meta.optimizedFile : null;
-}
-
-function fmtVideoSec(sec) {
-  if (!Number.isFinite(sec)) return "";
-  const s = Math.max(0, sec);
-  const m = Math.floor(s / 60);
-  const rem = s - m * 60;
-  const whole = Math.floor(rem);
-  const tenth = Math.floor((rem - whole) * 10 + 0.0001);
-  return `${String(m).padStart(2, "0")}:${String(whole).padStart(2, "0")}.${tenth}`;
-}
-
-function roundVideoSec(value) {
-  const n = Number(value);
-  return Number.isFinite(n) && n >= 0 ? Math.round(n * 20) / 20 : null;
-}
-
-function buildVideoTimeResolver(meta, events) {
-  const anchors = [];
-  const initSec = roundVideoSec(meta?.initialContext?.videoTimeSec);
-  if (initSec !== null) {
-    anchors.push({ tMs: 0, videoTimeSec: initSec, paused: Boolean(meta?.initialContext?.videoPaused), rate: Number(meta?.initialContext?.playbackRate) || 1 });
-  }
-  for (const ev of events) {
-    const rawSec = ev.videoTimeSec ?? ev.context?.videoTimeSec;
-    const sec = roundVideoSec(rawSec);
-    if (sec === null) continue;
-    const rate = Number(ev.playbackRate ?? ev.context?.playbackRate);
-    const prevPaused = anchors.at(-1)?.paused ?? false;
-    const paused = ev.type === "video_pause" ? true
-      : ev.type === "video_play" || ev.type === "video_tick" ? false
-      : typeof ev.videoPaused === "boolean" ? ev.videoPaused
-      : typeof ev.context?.videoPaused === "boolean" ? ev.context.videoPaused
-      : prevPaused;
-    anchors.push({
-      tMs: ms(ev.tMs),
-      videoTimeSec: sec,
-      paused,
-      rate: Number.isFinite(rate) && rate > 0 && rate <= 8 ? rate : (anchors.at(-1)?.rate || 1),
-    });
-  }
-  if (!anchors.length) return null;
-  anchors.sort((a, b) => a.tMs - b.tMs);
-  return (targetMs) => {
-    const t = ms(targetMs);
-    let idx = 0;
-    while (idx + 1 < anchors.length && anchors[idx + 1].tMs <= t) idx++;
-    const a = anchors[idx];
-    const b = anchors[idx + 1];
-    if (t <= a.tMs) return a.videoTimeSec;
-    if (a.paused) return a.videoTimeSec;
-    if (b && b.tMs > a.tMs) {
-      const dtSec = (t - a.tMs) / 1000;
-      const expected = a.videoTimeSec + dtSec * a.rate;
-      // If a seek happened right at b, project linearly at a.rate instead of interpolating across the jump.
-      const bExpected = a.videoTimeSec + ((b.tMs - a.tMs) / 1000) * a.rate;
-      if (Math.abs(b.videoTimeSec - bExpected) > 1.2) {
-        return roundVideoSec(expected);
-      }
-      const ratio = (t - a.tMs) / (b.tMs - a.tMs);
-      return roundVideoSec(a.videoTimeSec + (b.videoTimeSec - a.videoTimeSec) * ratio);
-    }
-    return roundVideoSec(a.videoTimeSec + ((t - a.tMs) / 1000) * a.rate);
-  };
-}
-
-export function buildAgentPacket({ meta, events = [], keyframes = [], transcript = meta.transcript, agentVariant = "optimized" }) {
-  const speech = normalizedTranscript(transcript);
-  const resolveVideoTimeAt = buildVideoTimeResolver(meta, events);
-  const assets = new Map();
-  let context = {
-    projectId: meta.projectId || null,
-    mode: meta.mode || null,
-    targetType: meta.targetType || null,
-    targetId: meta.targetId || null,
-    bundleId: meta.bundleId || null,
-    itemId: meta.itemId || null,
-    title: meta.title || null,
-    ...bounded(meta.initialContext || {}),
-  };
-  const projectsMap = new Map();
-  const contextTimeline = [{ tMs: 0, ...context }];
-  function touchProject(ctxObj, momentObj = null, kfPath = null) {
-    const pid = ctxObj.projectId || meta.projectId || "unknown";
-    if (!projectsMap.has(pid)) {
-      projectsMap.set(pid, {
-        projectId: pid,
-        projectName: ctxObj.projectName || pid,
-        targets: new Map(),
-        keyframes: new Set(),
-        spokenSegments: [],
-        momentCount: 0,
-      });
-    }
-    const entry = projectsMap.get(pid);
-    if (ctxObj.projectName && entry.projectName === pid) entry.projectName = ctxObj.projectName;
-    const tKey = JSON.stringify([ctxObj.mode || "", ctxObj.targetType || "", ctxObj.bundleId || "", ctxObj.itemId || ctxObj.targetId || "", ctxObj.assetPath || ""]);
-    if (!entry.targets.has(tKey)) {
-      entry.targets.set(tKey, {
-        mode: ctxObj.mode || null,
-        targetType: ctxObj.targetType || null,
-        bundleId: ctxObj.bundleId || null,
-        targetId: ctxObj.targetId || ctxObj.itemId || null,
-        itemId: ctxObj.itemId || null,
-        title: ctxObj.title || null,
-        assetPath: ctxObj.assetPath || null,
-      });
-    }
-    if (momentObj) entry.momentCount += 1;
-    if (kfPath) entry.keyframes.add(kfPath);
-  }
-  function inspect() {
-    touchProject(context);
-    const { projectId, assetType, assetPath, itemId, variant, lens, videoTimeSec } = context;
-    if (!assetType && !assetPath && !itemId) return;
-    const asset = { projectId: projectId ?? null, assetType: assetType ?? null, assetPath: assetPath ?? null, itemId: itemId ?? null, variant: variant ?? null, lens: lens ?? null };
-    const key = JSON.stringify(asset);
-    if (!assets.has(key)) assets.set(key, { ...asset, videoTimeRangeSec: null });
-    if (Number.isFinite(videoTimeSec)) {
-      const row = assets.get(key);
-      const [lo, hi] = row.videoTimeRangeSec || [videoTimeSec, videoTimeSec];
-      row.videoTimeRangeSec = [Math.min(lo, videoTimeSec), Math.max(hi, videoTimeSec)];
-    }
-  }
-  inspect();
-  let click = 0;
-  let segmentIndex = 0;
-  let recentSegment;
-  const moments = [];
-  const speechBursts = new Map();
-  const findNearestKeyframe = (t, reason = null, seq = null, videoSec = null, projectId = null) => {
-    const pool = projectId
-      ? keyframes.filter(f => !f.projectId || f.projectId === projectId)
-      : keyframes;
-    const candidates = pool.length ? pool : keyframes;
-    const paired = seq != null && candidates.find(f => f.seq === seq && (!reason || !f.reason || f.reason === reason));
-    if (paired) return paired.path;
-    const byTime = candidates.reduce((best, f) => Math.abs(t - f.tMs) < Math.abs(t - (best?.tMs ?? Infinity)) ? f : best, null);
-    if (byTime && Math.abs(t - byTime.tMs) <= 2500) return byTime.path;
-    if (Number.isFinite(videoSec)) {
-      const byVideo = candidates.reduce((best, f) => {
-        if (!Number.isFinite(f.videoTimeSec)) return best;
-        return Math.abs(videoSec - f.videoTimeSec) < Math.abs(videoSec - (best?.videoTimeSec ?? Infinity)) ? f : best;
-      }, null);
-      if (byVideo && Math.abs(videoSec - byVideo.videoTimeSec) <= 2.5) return byVideo.path;
-    }
-    return null;
-  };
-  for (const event of events) {
-    const change = { ...event.context, ...Object.fromEntries(assetKeys.filter(k => Object.hasOwn(event, k)).map(k => [k, event[k]])) };
-    if (["projectId", "assetPath", "itemId"].some(k => Object.hasOwn(change, k) && context[k] !== change[k])) {
-      context = {
-        projectId: change.projectId ?? context.projectId,
-        projectName: change.projectName ?? context.projectName,
-        mode: change.mode ?? context.mode,
-        targetType: change.targetType ?? context.targetType,
-        targetId: change.targetId ?? context.targetId,
-        bundleId: change.bundleId ?? context.bundleId,
-        itemId: change.itemId ?? context.itemId,
-        title: change.title ?? context.title,
-      };
-    }
-    context = { ...context, ...change };
-    contextTimeline.push({ tMs: ms(event.tMs), ...context });
-    inspect();
-    if (event.type === "pointermove" || event.type === "video_tick") continue;
-    const t = event.tMs;
-    while (segmentIndex < speech.segments.length && speech.segments[segmentIndex].startMs <= t) {
-      const next = speech.segments[segmentIndex++];
-      if (!recentSegment || next.endMs >= recentSegment.endMs) recentSegment = next;
-    }
-    const future = speech.segments[segmentIndex];
-    const pastDistance = recentSegment ? Math.max(0, t - recentSegment.endMs) : Infinity;
-    const nextDistance = future ? future.startMs - t : Infinity;
-    const spoken = Math.min(pastDistance, nextDistance) <= 2500 ? (pastDistance <= nextDistance ? recentSegment : future) : null;
-    const seq = event.type === "click" ? ++click : event.seq;
-    const resolvedVideoSec = roundVideoSec(event.videoTimeSec ?? context.videoTimeSec) ?? (resolveVideoTimeAt ? resolveVideoTimeAt(t) : null);
-    const keyframe = findNearestKeyframe(t, event.type, seq, resolvedVideoSec, context.projectId || meta.projectId || null);
-    if (event.type === "speech_start" && Number.isInteger(seq)) {
-      speechBursts.set(seq, {
-        seq, startMs: t, endMs: t,
-        projectId: context.projectId || meta.projectId || null,
-        itemId: context.itemId || context.targetId || null,
-        videoStartSec: resolvedVideoSec, videoEndSec: resolvedVideoSec,
-        keyframe, spoken: spoken ? text(spoken.text) : null,
-      });
-    } else if (event.type === "speech_end" && Number.isInteger(seq)) {
-      const prevBurst = speechBursts.get(seq) || {
-        seq, startMs: t,
-        projectId: context.projectId || meta.projectId || null,
-        itemId: context.itemId || context.targetId || null,
-        videoStartSec: roundVideoSec(event.videoStartSec) ?? resolvedVideoSec, keyframe,
-      };
-      prevBurst.endMs = t;
-      prevBurst.videoEndSec = roundVideoSec(event.videoEndSec) ?? resolvedVideoSec ?? prevBurst.videoStartSec;
-      if (!prevBurst.keyframe) prevBurst.keyframe = keyframe;
-      if (!prevBurst.spoken && spoken) prevBurst.spoken = text(spoken.text);
-      speechBursts.set(seq, prevBurst);
-    }
-    const moment = {
-      ...Object.fromEntries(assetKeys.filter(k => context[k] != null).map(k => [k, context[k]])),
-      ...(resolvedVideoSec !== null ? { videoTimeSec: resolvedVideoSec } : {}),
-      ...event, ...(seq != null ? { seq } : {}), spoken: spoken ? text(spoken.text) : null,
-      keyframe,
-    };
-    touchProject(context, moment, keyframe);
-    moments.push(moment);
-  }
-  const contextAt = (targetMs) => {
-    const t = ms(targetMs);
-    let best = contextTimeline[0];
-    for (const row of contextTimeline) {
-      if (row.tMs <= t) best = row;
-      else break;
-    }
-    return best;
-  };
-  for (const seg of speech.segments) {
-    const segCtx = contextAt(seg.startMs);
-    const pid = segCtx.projectId || meta.projectId || "unknown";
-    touchProject(segCtx);
-    const videoStartSec = resolveVideoTimeAt ? resolveVideoTimeAt(seg.startMs) : null;
-    const videoEndSec = resolveVideoTimeAt ? resolveVideoTimeAt(seg.endMs) : null;
-    const kf = findNearestKeyframe(seg.startMs, "speech_start", null, videoStartSec, pid);
-    if (kf) projectsMap.get(pid)?.keyframes.add(kf);
-    projectsMap.get(pid)?.spokenSegments.push({
-      startMs: seg.startMs,
-      endMs: seg.endMs,
-      mode: segCtx.mode || null,
-      targetId: segCtx.itemId || segCtx.targetId || null,
-      ...(videoStartSec !== null ? { videoStartSec, videoEndSec } : {}),
-      text: seg.text,
-      keyframe: kf,
-    });
-  }
-  const videoTimeline = [];
-  if (resolveVideoTimeAt) {
-    if (speech.segments.length) {
-      for (const seg of speech.segments) {
-        const segCtx = contextAt(seg.startMs);
-        const videoStartSec = resolveVideoTimeAt(seg.startMs);
-        const videoEndSec = resolveVideoTimeAt(seg.endMs);
-        videoTimeline.push({
-          source: "transcript",
-          projectId: segCtx.projectId || meta.projectId || null,
-          targetId: segCtx.itemId || segCtx.targetId || null,
-          startMs: seg.startMs,
-          endMs: seg.endMs,
-          videoStartSec,
-          videoEndSec,
-          text: seg.text,
-          keyframe: findNearestKeyframe(seg.startMs, "speech_start", null, videoStartSec, segCtx.projectId || meta.projectId || null),
-        });
-      }
-    } else if (speechBursts.size) {
-      for (const burst of speechBursts.values()) {
-        const prev = videoTimeline.at(-1);
-        const samePausedMoment = prev &&
-          prev.projectId === burst.projectId &&
-          prev.targetId === burst.itemId &&
-          Number.isFinite(prev.videoEndSec) &&
-          Number.isFinite(burst.videoStartSec) &&
-          Math.abs(prev.videoEndSec - burst.videoStartSec) <= 0.15 &&
-          Math.abs(burst.videoStartSec - burst.videoEndSec) <= 0.15 &&
-          (burst.startMs - prev.endMs) <= 4000;
-        if (samePausedMoment) {
-          prev.endMs = Math.max(prev.endMs, burst.endMs);
-          if (!prev.keyframe && burst.keyframe) prev.keyframe = burst.keyframe;
-          continue;
-        }
-        videoTimeline.push({
-          source: "vad",
-          projectId: burst.projectId || meta.projectId || null,
-          targetId: burst.itemId || null,
-          startMs: burst.startMs,
-          endMs: burst.endMs,
-          videoStartSec: burst.videoStartSec,
-          videoEndSec: burst.videoEndSec,
-          text: burst.spoken || null,
-          keyframe: burst.keyframe || null,
-        });
-      }
-    }
-  }
-  const byProject = [...projectsMap.values()].map((p) => ({
-    projectId: p.projectId,
-    projectName: p.projectName,
-    momentCount: p.momentCount,
-    targets: [...p.targets.values()],
-    keyframes: [...p.keyframes],
-    spokenSegments: p.spokenSegments,
-  }));
-  const projectsTouched = byProject.map((p) => p.projectId).filter(Boolean);
-  const summaryLines = [
-    `# ${meta.title || meta.id}`, "",
-    `${meta.mode} · ${meta.targetType} ${meta.targetId || ""} · ${meta.durationMs} ms · ${meta.status}${projectsTouched.length > 1 ? ` · global (${projectsTouched.join(", ")})` : ""}`,
-    "", speech.text.slice(0, 1600),
-  ];
-  if (projectsTouched.length > 1 || byProject.some((p) => p.targets.length > 1)) {
-    summaryLines.push("", "## By project & target");
-    for (const p of byProject) {
-      const targetList = p.targets.map((t) => `${t.mode || "project"}:${t.targetId || t.itemId || "root"}`).join(", ");
-      summaryLines.push(`- ${p.projectId} (${p.momentCount} events · ${p.keyframes.length} keyframes): ${targetList}`);
-    }
-  }
-  if (videoTimeline.length) {
-    summaryLines.push("", "## Video timeline");
-    for (const row of videoTimeline.slice(0, 40)) {
-      const range = row.videoEndSec !== null && row.videoEndSec !== row.videoStartSec
-        ? `@${fmtVideoSec(row.videoStartSec)}–${fmtVideoSec(row.videoEndSec)}`
-        : `@${fmtVideoSec(row.videoStartSec)}`;
-      summaryLines.push(`- video ${range} (rec ${row.startMs} ms) ${row.text || ""} ${row.keyframe || ""}`.trimEnd());
-    }
-  }
-  summaryLines.push(
-    ...moments.slice(0, 40).map(m => {
-      const vTag = Number.isFinite(m.videoTimeSec) ? `video @${fmtVideoSec(m.videoTimeSec)}` : "";
-      return `- ${m.tMs} ms · ${m.type} ${vTag} ${m.assetPath || ""} ${m.spoken || ""} ${m.keyframe || ""}`.replace(/\s+/g, " ").trimEnd();
-    }),
-  );
-  const summaryMarkdown = summaryLines.join("\n").trimEnd() + "\n";
-  return {
-    version: 1, recordingId: meta.id, projectId: meta.projectId, createdAt: meta.createdAt,
-    status: meta.status, durationMs: meta.durationMs, scope: meta.scope, preferredMedia: preferredMedia(meta, agentVariant),
-    target: Object.fromEntries(["mode", "targetType", "targetId", "bundleId", "itemId", "initialContext"].map(k => [k, meta[k]])),
-    projectsTouched, byProject,
-    mediaInspect: [...assets.values()], transcript: speech, keyframes, moments,
-    ...(videoTimeline.length ? { videoTimeline } : {}),
-    summaryMarkdown,
-  };
-}
-
-function checked(base, ...parts) {
-  const file = resolveInside(base, ...parts);
-  let current = base;
-  for (const part of path.relative(base, file).split(path.sep).filter(Boolean)) {
-    current = path.join(current, part);
-    if (fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error("Unexpected recording symlink");
-  }
-  return file;
+export function computeFfmpegTimeoutMs(durationMs = 0, rawBytes = 0) {
+  const estSec = Math.max(ms(durationMs) / 1000, (Number(rawBytes) || 0) / (80 * 1024));
+  return Math.min(30 * 60 * 1000, Math.max(120_000, Math.round(estSec * 600)));
 }
 
 function store(projectId, rootDir) {
@@ -448,7 +75,7 @@ export function unarchiveRecording(projectId, recId, rootDir = PROJECTS_DIR) {
     let recording = saved;
     if (fs.existsSync(checked(dir, "meta.json"))) {
       const meta = readMeta(dir);
-      Object.assign(meta, { status: "open", acknowledgedByProjects: [], resolvedAt: null, updatedAt: new Date().toISOString() });
+      Object.assign(meta, { status: "open", inProgress: false, acknowledgedByProjects: [], resolvedAt: null, updatedAt: new Date().toISOString() });
       recording = persist(dir, meta, meta.packetAgentVariant);
     }
     if (!recording) throw Object.assign(new Error("Recording not found"), { statusCode: 404 });
@@ -458,7 +85,10 @@ export function unarchiveRecording(projectId, recId, rootDir = PROJECTS_DIR) {
 }
 
 function summary(meta) {
-  const { keyframes, transcript, initialContext, mediaVersion, transcribedMediaVersion, packetAgentVariant, ...fields } = meta;
+  const {
+    keyframes, transcript, initialContext, mediaVersion, transcribedMediaVersion, packetAgentVariant,
+    lastChunkSize, lastChunkSha256, lastCheckpointSha256, finalizeSha256, timelineBytes, ...fields
+  } = meta;
   return { ...fields, ownerProjectId: meta.projectId, acknowledgedByProjects: meta.acknowledgedByProjects || [], transcriptPreview: text(transcript?.text, 240) };
 }
 
@@ -466,11 +96,13 @@ export function listRecordings(projectId, filters = {}, rootDir = PROJECTS_DIR) 
   const base = store(projectId, rootDir);
   if (!fs.existsSync(base)) return [];
   const excluded = new Set(archived(base).map(r => r.id));
+  const includeInProgress = filters.includeInProgress === true || filters.includeInProgress === "true";
   return fs.readdirSync(base, { withFileTypes: true })
     .filter(e => e.isDirectory() && e.name.startsWith("rec-") && !excluded.has(e.name))
     .flatMap(e => {
       try { return [summary(readMeta(recordingDir(base, e.name)))]; } catch { return []; }
     })
+    .filter(r => includeInProgress || !r.inProgress)
     .filter(r => ["targetType", "targetId", "bundleId", "status"].every(k => !filters[k] || r[k] === filters[k]))
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
@@ -484,60 +116,42 @@ export function getRecording(projectId, recId, rootDir = PROJECTS_DIR) {
   return { meta: readMeta(dir), agentPacket: readJson(dir, "agent-packet.json") };
 }
 
-function atomicFile(file, bytes) {
-  const tmp = file + "." + newId("tmp");
-  try {
-    fs.writeFileSync(tmp, bytes, { flag: "wx" });
-    fs.renameSync(tmp, file);
-  } finally {
-    fs.rmSync(tmp, { force: true });
+function validateDurationCeiling(durationMs) {
+  if (durationMs === undefined || durationMs === null) return 0;
+  const n = Number(durationMs);
+  if (!Number.isFinite(n) || n < 0 || n > MAX_RECORDING_DURATION_MS) {
+    throw Object.assign(new Error(`Recording duration exceeds ${Math.round(MAX_RECORDING_DURATION_MS / 1000)}s limit`), {
+      statusCode: 400, code: "DURATION_LIMIT",
+    });
+  }
+  return Math.round(n);
+}
+
+function validateEventsArray(events, existingCount = 0) {
+  if (!Array.isArray(events) || existingCount + events.length > MAX_RECORDING_EVENTS ||
+      events.some(e => !object(e) || !e.type || typeof e.type !== "string")) {
+    throw new Error("Invalid telemetry events");
   }
 }
 
 function persist(dir, meta, agentVariant = loadStudioConfig().recordingAgentVariant, rawEvents) {
-  const events = cleanTelemetryEvents(rawEvents ?? readJsonLines(checked(dir, "timeline.jsonl")));
+  const timelinePath = checked(dir, "timeline.jsonl");
+  if (Number.isInteger(meta.timelineBytes)) reconcileFileOffset(timelinePath, meta.timelineBytes);
+  const events = cleanTelemetryEvents(rawEvents ?? readTimelineLines(timelinePath, MAX_TIMELINE_BYTES));
   meta.cleanedEventCount = events.length;
   meta.packetAgentVariant = agentVariant;
   const packet = buildAgentPacket({ meta, events, keyframes: meta.keyframes, agentVariant });
   meta.ownerProjectId = meta.projectId;
   meta.projectsTouched = [...new Set([meta.projectId, ...packet.projectsTouched])];
   meta.acknowledgedByProjects ??= [];
-  writeJsonAtomic(checked(dir, "agent-packet.json"), packet);
-  atomicFile(checked(dir, "summary.md"), packet.summaryMarkdown);
-  writeJsonAtomic(checked(dir, "meta.json"), meta);
+  // Stage all three temp files first, then commit meta.json LAST so any earlier rename failure
+  // leaves the previous committed meta.json intact for safe rollback and retry.
+  writePreparedTripletAtomic([
+    { target: checked(dir, "agent-packet.json"), bytes: Buffer.from(JSON.stringify(packet, null, 2) + "\n", "utf8") },
+    { target: checked(dir, "summary.md"), bytes: Buffer.from(packet.summaryMarkdown, "utf8") },
+    { target: checked(dir, "meta.json"), bytes: Buffer.from(JSON.stringify(meta, null, 2) + "\n", "utf8") },
+  ]);
   return meta;
-}
-
-function saveFrame(dir, frame, index) {
-  const source = Buffer.isBuffer(frame) ? frame : frame?.dataUrl ?? frame?.buffer;
-  let bytes = source;
-  let declared;
-  if (!Buffer.isBuffer(source)) {
-    if (typeof source !== "string" || source.length > 4 * Math.ceil(2 * MiB / 3) + 32) throw new Error("Invalid keyframe size");
-    const match = /^data:image\/(jpeg|png);base64,([A-Za-z0-9+/]+={0,2})$/.exec(source);
-    if (!match) throw new Error("Invalid keyframe data URL");
-    declared = match[1];
-    bytes = Buffer.from(match[2], "base64");
-  }
-  const png = bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"));
-  const jpeg = bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"));
-  if (bytes.length > 2 * MiB || !(png || jpeg) || declared && declared !== (png ? "png" : "jpeg")) throw new Error("Invalid keyframe image");
-  const file = `frames/kf-${String(index + 1).padStart(2, "0")}.${png ? "png" : "jpg"}`;
-  fs.writeFileSync(checked(dir, file), bytes, { flag: "wx" });
-  const videoTimeSec = roundVideoSec(frame?.videoTimeSec);
-  const kfProjectId = text(frame?.projectId, 128);
-  const kfMode = text(frame?.mode, 40);
-  const kfTargetId = text(frame?.targetId, 128);
-  return {
-    path: file,
-    tMs: ms(frame.tMs),
-    reason: text(frame.reason, 80),
-    seq: Number.isInteger(frame.seq) ? frame.seq : null,
-    ...(videoTimeSec !== null ? { videoTimeSec } : {}),
-    ...(kfProjectId ? { projectId: kfProjectId } : {}),
-    ...(kfMode ? { mode: kfMode } : {}),
-    ...(kfTargetId ? { targetId: kfTargetId } : {}),
-  };
 }
 
 export function createRecording(projectId, input, rootDir = PROJECTS_DIR, settings = loadStudioConfig()) {
@@ -545,23 +159,34 @@ export function createRecording(projectId, input, rootDir = PROJECTS_DIR, settin
   const { scope = settings.recordingDefaultScope ?? "stage", targetType = "project", events = [], keyframes = [] } = input;
   if (!["stage", "screen", "telemetry_only"].includes(scope) ||
       !["bundle_item", "reel", "text_doc", "guide", "project"].includes(targetType)) throw new Error("Invalid recording scope or target");
-  if (!Array.isArray(keyframes) || keyframes.length > 48) throw new Error("Expected at most 48 keyframes");
-  if (!Array.isArray(events) || events.length > 20000 || events.some(e => !object(e) || !e.type || typeof e.type !== "string")) throw new Error("Invalid telemetry events");
+  if (!Array.isArray(keyframes) || keyframes.length > MAX_RECORDING_KEYFRAMES) throw new Error(`Expected at most ${MAX_RECORDING_KEYFRAMES} keyframes`);
+  validateEventsArray(events, 0);
+  const durationMs = validateDurationCeiling(input.durationMs ?? 0);
+  const timelineBuf = serializeEventsJsonl(events);
+  if (timelineBuf.length > MAX_TIMELINE_BYTES) {
+    throw Object.assign(new Error("Recording telemetry size limit exceeded"), { statusCode: 413, code: "TIMELINE_SIZE_LIMIT" });
+  }
+  const preparedFrames = keyframes.map((f, i) => prepareFrame(f, i));
+  const inProgress = input.inProgress === true;
   const base = ensureDir(store(projectId, rootDir));
   const id = newId("rec");
   return withProjectFileLock(checked(base, ".lock"), () => {
     const dir = fs.mkdtempSync(checked(base, ".creating-"));
     try {
       ensureDir(checked(dir, "frames"));
-      const frames = keyframes.map((f, i) => saveFrame(dir, f, i));
+      writePreparedFrames(dir, preparedFrames);
+      const frames = preparedFrames.map(p => p.entry);
       const now = new Date().toISOString();
       const meta = {
-        id, projectId, status: "open", scope, targetType, targetId: text(input.targetId),
+        id, projectId, status: "open", inProgress, scope, targetType, targetId: text(input.targetId),
         itemId: text(input.itemId), bundleId: text(input.bundleId), mode: text(input.mode), title: text(input.title),
-        durationMs: ms(input.durationMs), viewport: bounded(input.viewport || {}), initialContext: bounded(input.initialContext || {}),
+        durationMs, viewport: bounded(input.viewport || {}), initialContext: bounded(input.initialContext || {}),
         hasAudio: input.hasAudio === true, hasVideo: input.hasVideo === true, rawFile: null, rawBytes: 0,
-        optimizedFile: null, optimizedBytes: 0, optimizationStatus: "none", transcript: normalizedTranscript(input.transcript),
-        keyframes: frames, keyframeCount: frames.length, eventCount: events.length, createdAt: now, updatedAt: now, resolvedAt: null,
+        optimizedFile: null, optimizedBytes: 0, optimizationStatus: "none", transcriptStatus: "none",
+        transcript: normalizedTranscript(input.transcript),
+        keyframes: frames, keyframeCount: frames.length, eventCount: events.length, timelineBytes: timelineBuf.length,
+        createdAt: now, updatedAt: now, resolvedAt: null,
+        ...(inProgress ? { chunkSeq: -1, checkpointSeq: -1, lastChunkAt: now } : {}),
       };
       writeJsonLinesAtomic(checked(dir, "timeline.jsonl"), events);
       persist(dir, meta, settings.recordingAgentVariant, events);
@@ -587,32 +212,342 @@ function edit(projectId, id, rootDir, fn) {
 
 export const recordingMediaExtensions = Object.freeze({ "video/webm": "webm", "video/mp4": "mp4", "audio/mp4": "m4a", "audio/webm": "webm" });
 
-export function saveRecordingMedia(projectId, id, buffer, { mime, ext, agentVariant, optimize = false } = {}, rootDir = PROJECTS_DIR) {
-  ext = ext?.replace(/^\./, "");
-  mime = mime?.split(";")[0].trim().toLowerCase() ?? { mp4: "video/mp4", webm: "video/webm", m4a: "audio/mp4" }[ext || "webm"];
-  const extension = Object.hasOwn(recordingMediaExtensions, mime) ? recordingMediaExtensions[mime] : null;
-  if (!extension || ext && extension !== ext) throw Object.assign(new Error("Unsupported recording media"), { statusCode: 415 });
-  if (!Buffer.isBuffer(buffer) || !buffer.length || buffer.length > 100 * MiB) throw new Error("Invalid media size");
+function resolveMediaMime(mime, ext) {
+  const cleanExt = ext?.replace(/^\./, "");
+  const cleanMime = mime?.split(";")[0].trim().toLowerCase() ?? { mp4: "video/mp4", webm: "video/webm", m4a: "audio/mp4" }[cleanExt || "webm"];
+  const extension = Object.hasOwn(recordingMediaExtensions, cleanMime) ? recordingMediaExtensions[cleanMime] : null;
+  if (!extension || cleanExt && extension !== cleanExt) throw Object.assign(new Error("Unsupported recording media"), { statusCode: 415 });
+  return { mime: cleanMime, extension };
+}
+
+function commitMediaMeta(dir, meta, { rawFile, size, mime, agentVariant, optimize }) {
+  const previous = meta.rawFile;
+  if (previous && !/^raw\.(?:webm|mp4|m4a)$/.test(previous)) throw new Error("Invalid stored recording media name");
+  const hasVideo = mime.startsWith("video/");
+  if (meta.transcribedMediaVersion) {
+    meta.transcript = normalizedTranscript();
+    delete meta.transcribedMediaVersion;
+  }
+  Object.assign(meta, {
+    rawFile, rawBytes: size, rawMime: mime, rawSeekable: !rawFile.endsWith(".webm"),
+    hasVideo, hasAudio: !hasVideo || meta.hasAudio,
+    mediaVersion: newId("upload"), optimizedFile: null, optimizedBytes: 0,
+    optimizationStatus: hasVideo && optimize ? "pending" : "none",
+  });
+  persist(dir, meta, agentVariant);
+  if (previous && previous !== rawFile) fs.rmSync(checked(dir, previous), { force: true });
+  fs.rmSync(checked(dir, "agent-video.mp4"), { force: true });
+  return meta;
+}
+
+export function saveRecordingMedia(projectId, id, buffer, { mime, ext, agentVariant, optimize = false, maxBytes = MAX_RECORDING_MEDIA_BYTES } = {}, rootDir = PROJECTS_DIR) {
+  const resolved = resolveMediaMime(mime, ext);
+  if (!Buffer.isBuffer(buffer) || !buffer.length || buffer.length > maxBytes) {
+    throw Object.assign(new Error("Invalid media size"), { statusCode: buffer?.length > maxBytes ? 413 : 400 });
+  }
   return edit(projectId, id, rootDir, (dir, meta) => {
     if (meta.status !== "open") throw Object.assign(new Error("Recording resolved"), { statusCode: 409 });
-    const previous = meta.rawFile;
-    if (previous && !/^raw\.(?:webm|mp4|m4a)$/.test(previous)) throw new Error("Invalid stored recording media name");
-    const rawFile = "raw." + extension;
+    if (meta.inProgress) throw Object.assign(new Error("Cannot replace media while recording is in progress"), { statusCode: 409 });
+    const rawFile = "raw." + resolved.extension;
     atomicFile(checked(dir, rawFile), buffer);
-    const hasVideo = mime.startsWith("video/");
-    if (meta.transcribedMediaVersion) {
-      meta.transcript = normalizedTranscript();
-      delete meta.transcribedMediaVersion;
-    }
-    Object.assign(meta, {
-      rawFile, rawBytes: buffer.length, rawMime: mime, hasVideo, hasAudio: !hasVideo || meta.hasAudio,
-      mediaVersion: newId("upload"), optimizedFile: null, optimizedBytes: 0, optimizationStatus: hasVideo && optimize ? "pending" : "none",
-    });
-    persist(dir, meta, agentVariant);
-    if (previous && previous !== rawFile) fs.rmSync(checked(dir, previous), { force: true });
-    fs.rmSync(checked(dir, "agent-video.mp4"), { force: true });
-    return meta;
+    return commitMediaMeta(dir, meta, { rawFile, size: buffer.length, mime: resolved.mime, agentVariant, optimize });
   });
+}
+
+export function saveRecordingMediaFromFile(projectId, id, tempFilePath, { mime, ext, agentVariant, optimize = false, maxBytes = MAX_RECORDING_MEDIA_BYTES } = {}, rootDir = PROJECTS_DIR) {
+  const resolved = resolveMediaMime(mime, ext);
+  const { fd, size } = openVerifiedRegularFile(tempFilePath);
+  try {
+    if (size <= 0 || size > maxBytes) {
+      throw Object.assign(new Error("Invalid media size"), { statusCode: size > maxBytes ? 413 : 400 });
+    }
+    return edit(projectId, id, rootDir, (dir, meta) => {
+      if (meta.status !== "open") throw Object.assign(new Error("Recording resolved"), { statusCode: 409 });
+      if (meta.inProgress) throw Object.assign(new Error("Cannot replace media while recording is in progress"), { statusCode: 409 });
+      const rawFile = "raw." + resolved.extension;
+      const written = copyFdToAtomicFile(fd, checked(dir, rawFile));
+      return commitMediaMeta(dir, meta, { rawFile, size: written, mime: resolved.mime, agentVariant, optimize });
+    });
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function appendRecordingChunk(projectId, id, chunkPathOrBuffer, { mime, seq = null, maxBytes = MAX_RECORDING_MEDIA_BYTES, maxChunkBytes = MAX_MEDIA_CHUNK_BYTES } = {}, rootDir = PROJECTS_DIR) {
+  const resolved = resolveMediaMime(mime);
+  if (seq !== null && (!Number.isInteger(seq) || seq < 0)) throw Object.assign(new Error("Invalid chunk sequence"), { statusCode: 400 });
+  const inspected = inspectChunkSource(chunkPathOrBuffer);
+  try {
+    if (inspected.size <= 0) throw Object.assign(new Error("Empty media chunk"), { statusCode: 400 });
+    if (inspected.size > maxChunkBytes) {
+      throw Object.assign(new Error("Media chunk too large"), { statusCode: 413, code: "CHUNK_TOO_LARGE" });
+    }
+    return edit(projectId, id, rootDir, (dir, meta) => {
+      if (meta.status !== "open") throw Object.assign(new Error("Recording resolved"), { statusCode: 409 });
+      if (!meta.inProgress) throw Object.assign(new Error("Recording already finalized"), { statusCode: 409 });
+      const rawFile = "raw." + resolved.extension;
+      // Validate exact MIME BEFORE duplicate check so mismatched retries are always rejected with 415
+      if ((meta.rawMime && meta.rawMime !== resolved.mime) || (meta.rawFile && meta.rawFile !== rawFile)) {
+        throw Object.assign(new Error("Chunk MIME type does not match recording"), { statusCode: 415 });
+      }
+      const currentSeq = Number.isInteger(meta.chunkSeq) ? meta.chunkSeq : -1;
+      if (seq !== null) {
+        if (seq === currentSeq) {
+          if (meta.lastChunkSize === inspected.size && meta.lastChunkSha256 === inspected.sha256) {
+            return { meta, duplicate: true };
+          }
+          throw Object.assign(new Error("Retried media chunk does not match committed chunk"), { statusCode: 409, code: "CHUNK_MISMATCH" });
+        }
+        if (seq !== currentSeq + 1) {
+          throw Object.assign(new Error(`Out-of-order media chunk (expected ${currentSeq + 1}, got ${seq})`), {
+            statusCode: 409, code: "CHUNK_OUT_OF_ORDER",
+          });
+        }
+      }
+      const currentBytes = Number(meta.rawBytes) || 0;
+      if (currentBytes + inspected.size > maxBytes) {
+        throw Object.assign(new Error("Recording media size limit exceeded"), { statusCode: 413, code: "MEDIA_SIZE_LIMIT" });
+      }
+      const targetPath = checked(dir, rawFile);
+      const written = appendVerifiedChunk(chunkPathOrBuffer, inspected.fd, targetPath, currentBytes);
+      const hasVideo = resolved.mime.startsWith("video/");
+      Object.assign(meta, {
+        rawFile,
+        rawMime: resolved.mime,
+        rawBytes: currentBytes + written,
+        hasVideo,
+        hasAudio: !hasVideo || meta.hasAudio,
+        chunkSeq: seq !== null ? seq : currentSeq + 1,
+        lastChunkSize: written,
+        lastChunkSha256: inspected.sha256,
+        lastChunkAt: meta.updatedAt,
+      });
+      try {
+        writeJsonAtomic(checked(dir, "meta.json"), meta);
+      } catch (err) {
+        reconcileFileOffset(targetPath, currentBytes);
+        throw err;
+      }
+      return { meta, duplicate: false };
+    });
+  } finally {
+    if (inspected.fd !== null) fs.closeSync(inspected.fd);
+  }
+}
+
+export function checkpointRecording(projectId, id, input = {}, rootDir = PROJECTS_DIR) {
+  if (!object(input)) throw new Error("Expected a checkpoint object");
+  const events = Array.isArray(input.events) ? input.events : [];
+  const keyframes = Array.isArray(input.keyframes) ? input.keyframes : [];
+  const seq = input.checkpointSeq !== undefined && input.checkpointSeq !== null ? Number(input.checkpointSeq) : null;
+  if (seq !== null && (!Number.isInteger(seq) || seq < 0)) throw Object.assign(new Error("Invalid checkpoint sequence"), { statusCode: 400 });
+  const durationMs = input.durationMs !== undefined ? validateDurationCeiling(input.durationMs) : undefined;
+  const expectedChunkSeq = input.expectedChunkSeq !== undefined && input.expectedChunkSeq !== null ? Number(input.expectedChunkSeq) : null;
+  if (expectedChunkSeq !== null && (!Number.isInteger(expectedChunkSeq) || expectedChunkSeq < -1)) {
+    throw Object.assign(new Error("Invalid expectedChunkSeq"), { statusCode: 400 });
+  }
+  const serializedEvents = serializeEventsJsonl(events);
+
+  return edit(projectId, id, rootDir, (dir, meta) => {
+    if (meta.status !== "open") throw Object.assign(new Error("Recording resolved"), { statusCode: 409 });
+    if (!meta.inProgress) throw Object.assign(new Error("Recording already finalized"), { statusCode: 409 });
+    const existingFrames = Array.isArray(meta.keyframes) ? meta.keyframes : [];
+    const preparedFrames = keyframes.map((f, i) => prepareFrame(f, existingFrames.length + i));
+    const batchSha = hashBatchPayload(serializedEvents, preparedFrames);
+    const currentSeq = Number.isInteger(meta.checkpointSeq) ? meta.checkpointSeq : -1;
+    if (seq !== null) {
+      if (seq === currentSeq) {
+        if (meta.lastCheckpointSha256 === batchSha) {
+          return { meta, duplicate: true, eventCount: meta.eventCount, keyframeCount: meta.keyframeCount };
+        }
+        throw Object.assign(new Error("Retried checkpoint does not match committed batch"), { statusCode: 409, code: "CHECKPOINT_MISMATCH" });
+      }
+      if (seq !== currentSeq + 1) {
+        throw Object.assign(new Error(`Out-of-order checkpoint (expected ${currentSeq + 1}, got ${seq})`), {
+          statusCode: 409, code: "CHECKPOINT_OUT_OF_ORDER",
+        });
+      }
+    }
+    const existingEvents = Number(meta.eventCount) || 0;
+    validateEventsArray(events, existingEvents);
+    if (existingFrames.length + keyframes.length > MAX_RECORDING_KEYFRAMES) {
+      throw new Error(`Expected at most ${MAX_RECORDING_KEYFRAMES} keyframes`);
+    }
+    const timelinePath = checked(dir, "timeline.jsonl");
+    const prevTimelineBytes = Number.isInteger(meta.timelineBytes)
+      ? meta.timelineBytes
+      : (fs.statSync(timelinePath, { throwIfNoEntry: false })?.size || 0);
+    if (prevTimelineBytes + serializedEvents.length > MAX_TIMELINE_BYTES) {
+      throw Object.assign(new Error("Recording telemetry size limit exceeded"), { statusCode: 413, code: "TIMELINE_SIZE_LIMIT" });
+    }
+    const writtenFramePaths = writePreparedFrames(dir, preparedFrames);
+    try {
+      reconcileFileOffset(timelinePath, prevTimelineBytes);
+      if (serializedEvents.length) fs.appendFileSync(timelinePath, serializedEvents);
+      meta.keyframes = [...existingFrames, ...preparedFrames.map(p => p.entry)];
+      meta.keyframeCount = meta.keyframes.length;
+      meta.eventCount = existingEvents + events.length;
+      meta.timelineBytes = prevTimelineBytes + serializedEvents.length;
+      if (durationMs !== undefined) meta.durationMs = Math.max(ms(meta.durationMs), durationMs);
+      if (seq !== null) {
+        meta.checkpointSeq = seq;
+        meta.lastCheckpointSha256 = batchSha;
+      }
+      if (input.closing === true) {
+        meta.closingAt = meta.closingAt || meta.updatedAt;
+        if (expectedChunkSeq !== null) meta.expectedChunkSeq = expectedChunkSeq;
+      }
+      meta.lastChunkAt = meta.updatedAt;
+      writeJsonAtomic(checked(dir, "meta.json"), meta);
+      return { meta, duplicate: false, eventCount: meta.eventCount, keyframeCount: meta.keyframeCount };
+    } catch (err) {
+      reconcileFileOffset(timelinePath, prevTimelineBytes);
+      for (const p of writtenFramePaths) fs.rmSync(p, { force: true });
+      throw err;
+    }
+  });
+}
+
+export function finalizeRecording(projectId, id, input = {}, rootDir = PROJECTS_DIR, settings = loadStudioConfig()) {
+  if (!object(input)) throw new Error("Expected a finalize object");
+  const events = Array.isArray(input.events) ? input.events : [];
+  const keyframes = Array.isArray(input.keyframes) ? input.keyframes : [];
+  const durationMs = input.durationMs !== undefined ? validateDurationCeiling(input.durationMs) : undefined;
+  const serializedEvents = serializeEventsJsonl(events);
+
+  return edit(projectId, id, rootDir, (dir, meta) => {
+    const existingFrames = Array.isArray(meta.keyframes) ? meta.keyframes : [];
+    const preparedFrames = keyframes.map((f, i) => prepareFrame(f, existingFrames.length + i));
+    const finalizeSha = hashBatchPayload(serializedEvents, preparedFrames);
+    if (!meta.inProgress) {
+      if ((events.length === 0 && keyframes.length === 0) || (meta.finalizeSha256 && meta.finalizeSha256 === finalizeSha)) {
+        return { meta, alreadyFinalized: true };
+      }
+      throw Object.assign(new Error("Recording already finalized with unpersisted trailing data"), {
+        statusCode: 409, code: "RECORDING_ALREADY_FINALIZED",
+      });
+    }
+    const existingEvents = Number(meta.eventCount) || 0;
+    validateEventsArray(events, existingEvents);
+    if (existingFrames.length + keyframes.length > MAX_RECORDING_KEYFRAMES) {
+      throw new Error(`Expected at most ${MAX_RECORDING_KEYFRAMES} keyframes`);
+    }
+    const timelinePath = checked(dir, "timeline.jsonl");
+    const prevTimelineBytes = Number.isInteger(meta.timelineBytes)
+      ? meta.timelineBytes
+      : (fs.statSync(timelinePath, { throwIfNoEntry: false })?.size || 0);
+    if (prevTimelineBytes + serializedEvents.length > MAX_TIMELINE_BYTES) {
+      throw Object.assign(new Error("Recording telemetry size limit exceeded"), { statusCode: 413, code: "TIMELINE_SIZE_LIMIT" });
+    }
+    if (meta.rawFile && Number.isInteger(meta.rawBytes)) {
+      assertNotTruncated(checked(dir, meta.rawFile), meta.rawBytes);
+    }
+    const writtenFramePaths = writePreparedFrames(dir, preparedFrames);
+    try {
+      if (meta.rawFile && Number.isInteger(meta.rawBytes)) {
+        reconcileFileOffset(checked(dir, meta.rawFile), meta.rawBytes);
+      }
+      reconcileFileOffset(timelinePath, prevTimelineBytes);
+      if (serializedEvents.length) fs.appendFileSync(timelinePath, serializedEvents);
+      meta.keyframes = [...existingFrames, ...preparedFrames.map(p => p.entry)];
+      meta.keyframeCount = meta.keyframes.length;
+      meta.eventCount = existingEvents + events.length;
+      meta.timelineBytes = prevTimelineBytes + serializedEvents.length;
+      if (durationMs !== undefined) meta.durationMs = Math.max(ms(meta.durationMs), durationMs);
+      if ("title" in input && typeof input.title === "string" && input.title.trim()) meta.title = text(input.title);
+      if (typeof input.hasAudio === "boolean") meta.hasAudio = input.hasAudio;
+      if (typeof input.hasVideo === "boolean") meta.hasVideo = input.hasVideo;
+      if (input.recovered === true) meta.recovered = true;
+      meta.inProgress = false;
+      meta.finalizeSha256 = finalizeSha;
+      delete meta.lastChunkAt;
+      delete meta.closingAt;
+      delete meta.expectedChunkSeq;
+      delete meta.lastChunkSize;
+      delete meta.lastChunkSha256;
+      delete meta.lastCheckpointSha256;
+      if (meta.rawFile) {
+        meta.mediaVersion = meta.mediaVersion || newId("upload");
+        meta.rawSeekable = !meta.rawFile.endsWith(".webm");
+        meta.optimizationStatus = meta.hasVideo && settings.recordingOptimizeVideo ? "pending" : "none";
+        meta.transcriptStatus = meta.hasAudio && input.willTranscribe === true ? "pending" : "none";
+      } else {
+        meta.optimizationStatus = "none";
+        meta.transcriptStatus = "none";
+      }
+      persist(dir, meta, settings.recordingAgentVariant);
+      return { meta, alreadyFinalized: false };
+    } catch (err) {
+      reconcileFileOffset(timelinePath, prevTimelineBytes);
+      for (const p of writtenFramePaths) fs.rmSync(p, { force: true });
+      throw err;
+    }
+  });
+}
+
+export function recoverStaleRecordings(rootDir = PROJECTS_DIR, { staleAfterMs = STALE_RECORDING_MS, closingGraceMs = CLOSING_GRACE_MS, settings = loadStudioConfig(), willTranscribe = false } = {}) {
+  if (!fs.existsSync(rootDir)) return [];
+  const recovered = [];
+  for (const proj of listProjects(rootDir)) {
+    let base;
+    try { base = store(proj.id, rootDir); } catch { continue; }
+    if (!fs.existsSync(base)) continue;
+    const dirs = fs.readdirSync(base, { withFileTypes: true })
+      .filter(e => e.isDirectory() && e.name.startsWith("rec-"))
+      .map(e => e.name);
+    for (const recId of dirs) {
+      let action = null;
+      try {
+        withProjectFileLock(checked(base, ".lock"), () => {
+          const dir = recordingDir(base, recId);
+          if (!fs.existsSync(checked(dir, "meta.json"))) return;
+          const meta = readMeta(dir);
+          if (!meta.inProgress) return;
+          const now = Date.now();
+          const lastTouch = Date.parse(meta.lastChunkAt || meta.updatedAt || meta.createdAt || "");
+          const closingAt = meta.closingAt ? Date.parse(meta.closingAt) : NaN;
+          const expired = Number.isFinite(closingAt)
+            ? (now - closingAt) >= closingGraceMs
+            : (!Number.isFinite(lastTouch) || (now - lastTouch) >= staleAfterMs);
+          if (!expired) return;
+          const hasData = Boolean(meta.rawFile && (meta.rawBytes || 0) > 0) || (meta.eventCount || 0) > 0 || (meta.keyframeCount || 0) > 0;
+          if (!hasData) {
+            const items = archived(base);
+            if (items.some(r => r.id === recId)) writeJsonAtomic(checked(base, "archive.json"), { items: items.filter(r => r.id !== recId) });
+            fs.rmSync(dir, { recursive: true });
+            return;
+          }
+          if (meta.rawFile && Number.isInteger(meta.rawBytes)) {
+            reconcileFileOffset(checked(dir, meta.rawFile), meta.rawBytes);
+          }
+          meta.recovered = true;
+          meta.inProgress = false;
+          meta.updatedAt = new Date().toISOString();
+          delete meta.lastChunkAt;
+          delete meta.closingAt;
+          delete meta.expectedChunkSeq;
+          delete meta.lastChunkSize;
+          delete meta.lastChunkSha256;
+          delete meta.lastCheckpointSha256;
+          if (meta.rawFile) {
+            meta.mediaVersion = meta.mediaVersion || newId("upload");
+            meta.rawSeekable = !meta.rawFile.endsWith(".webm");
+            meta.optimizationStatus = meta.hasVideo && settings.recordingOptimizeVideo ? "pending" : "none";
+            meta.transcriptStatus = meta.hasAudio && willTranscribe ? "pending" : "none";
+          } else {
+            meta.optimizationStatus = "none";
+            meta.transcriptStatus = "none";
+          }
+          persist(dir, meta, settings.recordingAgentVariant);
+          action = { projectId: proj.id, meta };
+        });
+      } catch {
+        // Ignore concurrent delete/finalize races during recovery scan
+      }
+      if (action) recovered.push(action);
+    }
+  }
+  return recovered;
 }
 
 export function patchRecording(projectId, id, patch, rootDir = PROJECTS_DIR, options = {}) {
@@ -640,13 +575,18 @@ export function updateRecording(projectId, id, patch, rootDir = PROJECTS_DIR, { 
       if (patch.status === "open") acknowledgments.clear();
       else acknowledgments.add(acknowledgingProject);
       meta.acknowledgedByProjects = [...acknowledgments];
-      meta.status = [...touched].every(id => acknowledgments.has(id)) ? "resolved" : "open";
+      meta.status = [...touched].every(pid => acknowledgments.has(pid)) ? "resolved" : "open";
       meta.resolvedAt = meta.status === "resolved" ? meta.resolvedAt || meta.updatedAt : null;
     }
     if ("title" in patch) meta.title = text(patch.title);
     if ("transcript" in patch) {
       meta.transcript = normalizedTranscript(patch.transcript);
       meta.transcribedMediaVersion = mediaVersion || null;
+      if (meta.transcript.text && !("transcriptStatus" in patch)) meta.transcriptStatus = "ready";
+    }
+    if ("transcriptStatus" in patch) {
+      if (!["none", "pending", "ready", "failed"].includes(patch.transcriptStatus)) throw new Error("Invalid transcript status");
+      meta.transcriptStatus = patch.transcriptStatus;
     }
     if ("hasAudio" in patch) meta.hasAudio = patch.hasAudio === true;
     if ("optimizationStatus" in patch) {
@@ -663,7 +603,7 @@ export function updateRecording(projectId, id, patch, rootDir = PROJECTS_DIR, { 
 }
 
 export function resolveRecordingFile(projectId, recId, relPath, rootDir = PROJECTS_DIR) {
-  if (!/^(?:raw\.(?:webm|mp4|m4a)|agent-video\.mp4|agent-packet\.json|summary\.md|frames\/kf-\d{2}\.(?:jpg|png))$/.test(relPath)) throw new Error("Invalid recording file");
+  if (!/^(?:raw\.(?:webm|mp4|m4a)|agent-video\.mp4|agent-packet\.json|summary\.md|frames\/kf-\d{2,4}\.(?:jpg|png))$/.test(relPath)) throw new Error("Invalid recording file");
   const dir = recordingDir(store(projectId, rootDir), recId);
   const file = checked(dir, relPath);
   if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) throw Object.assign(new Error("Recording file not found"), { statusCode: 404 });
@@ -703,6 +643,7 @@ export function cleanupSettledRecordings(projectId, { dryRun = false, cleanRaw =
         Object.assign(meta, { rawFile: null, rawBytes: 0 });
       }
       if (meta.optimizationStatus === "pending") meta.optimizationStatus = "none";
+      if (meta.transcriptStatus === "pending") meta.transcriptStatus = "none";
       if (meta.optimizationStatus === "ready" && !(optimized?.isFile() && optimized.size > 0)) {
         Object.assign(meta, { optimizationStatus: "failed", optimizedFile: null, optimizedBytes: 0 });
       }
@@ -721,6 +662,39 @@ export function ffmpegRecordingInput(rawPath) {
   return ["-nostdin", "-v", "error", "-protocol_whitelist", "file", "-f", rawPath.endsWith(".webm") ? "matroska" : "mov", "-i", rawPath];
 }
 
+// Losslessly remux MediaRecorder WebM files (-c copy) so Duration and Cues seek indexes are present on disk.
+export async function remuxRecordingWebmAsync({ projectId, recId, rawPath, rootDir = PROJECTS_DIR, ffmpegPath = "ffmpeg", onDone, mediaVersion, getAgentVariant }) {
+  const meta = getRecordingMeta(projectId, recId, rootDir);
+  if (!meta.rawFile || !meta.rawFile.endsWith(".webm") || meta.rawSeekable) return null;
+  const raw = resolveRecordingFile(projectId, recId, meta.rawFile, rootDir);
+  if (rawPath !== raw) throw new Error("Invalid recording remux path");
+  const dir = path.dirname(raw);
+  const version = mediaVersion ?? meta.mediaVersion;
+  const tmp = checked(dir, "." + newId("remux") + ".webm");
+  const timeout = computeFfmpegTimeoutMs(meta.durationMs, meta.rawBytes);
+  try {
+    let ready = false;
+    try {
+      await exec(ffmpegPath, [...ffmpegRecordingInput(raw), "-map", "0", "-c", "copy", "-f", "webm", tmp], { timeout, maxBuffer: 4 * MiB });
+      ready = fs.statSync(tmp).size > 0;
+    } catch { /* Keep the original WebM if ffmpeg is missing or the payload is synthetic. */ }
+    if (!ready) return null;
+    const result = edit(projectId, recId, rootDir, (folder, latest) => {
+      if (version !== latest.mediaVersion || latest.inProgress || latest.rawFile !== "raw.webm") return null;
+      fs.renameSync(tmp, raw);
+      Object.assign(latest, { rawBytes: fs.statSync(raw).size, rawSeekable: true });
+      return persist(folder, latest, getAgentVariant?.());
+    });
+    if (result) onDone?.(result);
+    return result;
+  } catch (error) {
+    if ([404, 409].includes(error.statusCode)) return null;
+    throw error;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
 export async function optimizeRecordingVideoAsync({ projectId, recId, rawPath, outPath, rootDir = PROJECTS_DIR, ffmpegPath = "ffmpeg", onDone, mediaVersion, getAgentVariant }) {
   const meta = getRecordingMeta(projectId, recId, rootDir);
   const raw = resolveRecordingFile(projectId, recId, meta.rawFile, rootDir);
@@ -729,12 +703,14 @@ export async function optimizeRecordingVideoAsync({ projectId, recId, rawPath, o
   if (rawPath !== raw || outPath !== output) throw new Error("Invalid recording optimization paths");
   const version = mediaVersion ?? meta.mediaVersion;
   const tmp = checked(dir, "." + newId("encode") + ".mp4");
+  const timeout = computeFfmpegTimeoutMs(meta.durationMs, meta.rawBytes);
   try {
     let ready = false;
     try {
       await exec(ffmpegPath, [...ffmpegRecordingInput(raw), "-map", "0:v:0", "-map", "0:a:0?",
         "-vf", "fps=4,scale='min(1280,iw)':-2,pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "32",
-        "-preset", "veryfast", "-ac", "1", "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart", tmp], { timeout: 60000 });
+        "-preset", "veryfast", "-ac", "1", "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart", tmp],
+      { timeout, maxBuffer: 4 * MiB });
       ready = fs.statSync(tmp).size > 0;
     } catch { /* The packet and frames are usable without an encoder or video stream. */ }
     const result = edit(projectId, recId, rootDir, (folder, latest) => {
@@ -781,6 +757,7 @@ export function recordingFeedback(projectId, filters = {}, rootDir = PROJECTS_DI
     return withProjectFileLock(checked(base, ".lock"), () => rows.flatMap(row => {
       const dir = recordingDir(base, row.id);
       const meta = readMeta(dir);
+      if (meta.inProgress) return [];
       if (filters.status === "open" && (meta.status !== "open" || meta.acknowledgedByProjects?.includes(projectId))) return [];
       refreshPreference(dir, meta, variant);
       const media = preferredMedia(meta, variant);

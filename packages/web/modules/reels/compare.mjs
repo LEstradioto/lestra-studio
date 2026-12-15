@@ -1,7 +1,6 @@
 import { t as tr } from "../../core/i18n.mjs";
 // Round comparison for reels: previous-round player sync, split/flip/diff modes, heat strip playhead.
 import { ui } from "../../core/context.mjs";
-import { pauseVideoSilently } from "./live-note.mjs";
 
 export const reelCompare = {
   scope: "",
@@ -277,7 +276,7 @@ export function applyReelCompareUi({ prevRound = 1, curRound = 2, pauseOnDiff = 
   prev.playbackRate = main.playbackRate || ui.reelSpeed || 1;
   if (mode === "diff") {
     if (pauseOnDiff) {
-      pauseVideoSilently(main);
+      if (!main.paused) main.pause();
       if (!prev.paused) prev.pause();
     } else if (main.paused && !prev.paused) {
       prev.pause();

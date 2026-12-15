@@ -19,10 +19,12 @@ import {
 } from "./recorder/compositor.mjs";
 import { getActiveRecContext } from "./recorder/context.mjs";
 import { hudEl, reattachRecorderUi, rippleBoxEl, svgEl, syncHudControls } from "./recorder/hud.mjs";
+import { createRecordingStream } from "./recorder/stream.mjs";
 import { canUseDisplayMedia, resolveRecDefaultScope, setToolsOpen } from "./tool-rail.mjs";
 
-const MAX_DURATION_SEC = 600; // 10:00 auto-stop
-const WARN_DURATION_SEC = 300; // 05:00 amber timer
+const MAX_DURATION_SEC = 7200; // 2:00:00 safety ceiling (streamed to disk)
+const WARN_DURATION_SEC = 5400; // 1:30:00 amber timer
+const MAX_RECORDING_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB disk safety ceiling
 const MIN_DURATION_MS = 1000; // <1s discarded
 const SILENCE_WARN_MS = 5000;
 const SPEECH_ON_RMS = 0.018;
@@ -124,11 +126,16 @@ async function startRecordingInner({ scope } = {}) {
 
   // Setup MediaRecorder if we have video or audio tracks
   let mediaRecorder = null;
-  const chunks = [];
   let chunkBytes = 0;
   let byteLimitTriggered = false;
-  const MAX_RECORDING_BYTES = 92 * 1024 * 1024;
   let chosenMime = "";
+  let activeStreamRef = null;
+  const triggerSizeLimit = () => {
+    if (byteLimitTriggered) return;
+    byteLimitTriggered = true;
+    toast(tr("sizeLimitReachedSavingRecording"));
+    stopRecording({ discardShort: false, reason: "size-limit" });
+  };
   if ((hasVideo || hasAudio) && typeof MediaRecorder !== "undefined") {
     const combined = new MediaStream([...videoTracks, ...micTracks]);
     chosenMime = hasVideo ? pickVideoMime() : pickAudioOnlyMime();
@@ -149,12 +156,10 @@ async function startRecordingInner({ scope } = {}) {
     if (mediaRecorder) {
       mediaRecorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
-          chunks.push(ev.data);
           chunkBytes += ev.data.size;
+          activeStreamRef?.pushChunk(ev.data);
           if (!byteLimitTriggered && chunkBytes >= MAX_RECORDING_BYTES) {
-            byteLimitTriggered = true;
-            toast(tr("sizeLimitReachedSavingRecording"));
-            stopRecording({ discardShort: false, reason: "size-limit" });
+            triggerSizeLimit();
           }
         }
       };
@@ -202,6 +207,10 @@ async function startRecordingInner({ scope } = {}) {
     hasAudio: Boolean(hasAudio && mediaRecorder),
     events: [],
     keyframes: [],
+    capturedEventCount: 0,
+    capturedKeyframeCount: 0,
+    flushedEventCount: 0,
+    flushedKeyframeCount: 0,
     strokes: [],
     activeStroke: null,
     strokeCounter: 0,
@@ -223,7 +232,7 @@ async function startRecordingInner({ scope } = {}) {
     micStream,
     micTracks,
     mediaRecorder,
-    chunks,
+    stream: null,
     chosenMime,
     audioCtx,
     analyser,
@@ -282,6 +291,12 @@ async function startRecordingInner({ scope } = {}) {
     session.compositorRaf = requestAnimationFrame(tick);
   }
 
+  // Start incremental background streamer (flushes media, events & keyframes to disk)
+  const recStream = createRecordingStream({ session, onSizeLimit: triggerSizeLimit });
+  session.stream = recStream;
+  activeStreamRef = recStream;
+  recStream.start();
+
   // Start MediaRecorder
   if (mediaRecorder) {
     try { mediaRecorder.start(500); } catch {}
@@ -304,7 +319,7 @@ async function startRecordingInner({ scope } = {}) {
     if (session && !session.stopping) captureAnnotatedKeyframe("start");
   }, 140);
 
-  // Timer tick (250ms) · amber at 5:00, auto-stop at 10:00
+  // Timer tick (250ms) · amber at 1:30:00, safety auto-stop at 2:00:00
   session.timerInterval = setInterval(() => {
     if (!session || session.stopping) return;
     const elapsedSec = Math.floor((performance.now() - session.startPerf) / 1000);
@@ -452,24 +467,23 @@ function teardownSessionResources(s) {
   if (s.displayVideoEl) s.displayVideoEl.srcObject = null;
 }
 
+export function flushActiveRecordingOnPagehide() {
+  session?.stream?.flushKeepaliveOnPagehide?.();
+}
+
 export async function stopRecording({ discardShort = true, reason = "user" } = {}) {
   if (!session || session.stopping) return null;
   try { session.closeActiveSpeechBurst?.(performance.now()); } catch {}
   const s = session;
   s.stopping = true;
   ui.rec.saving = true;
-  const durationMs = Math.max(0, Math.round(performance.now() - s.startPerf));
+  const durationMs = Math.min(MAX_DURATION_SEC * 1000, Math.max(0, Math.round(performance.now() - s.startPerf)));
 
-  // Wait for final MediaRecorder chunk before tearing down tracks
-  const blobPromise = new Promise((resolve) => {
+  // Wait for final MediaRecorder chunk to land in s.stream before tearing down tracks
+  await new Promise((resolve) => {
     const mr = s.mediaRecorder;
     if (!mr || mr.state === "inactive") {
-      if (s.chunks.length) {
-        const mime = normalizeUploadMime(mr?.mimeType || s.chosenMime, s.hasVideo);
-        resolve(new Blob(s.chunks, { type: mime }));
-      } else {
-        resolve(null);
-      }
+      resolve();
       return;
     }
     let settled = false;
@@ -478,8 +492,7 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
       if (settled) return;
       settled = true;
       clearTimeout(stopGuard);
-      const mime = normalizeUploadMime(mr.mimeType || s.chosenMime, s.hasVideo);
-      resolve(s.chunks.length ? new Blob(s.chunks, { type: mime }) : null);
+      resolve();
     };
     stopGuard = setTimeout(done, 3000);
     mr.addEventListener("stop", done, { once: true });
@@ -496,10 +509,10 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
   if (svgEl) svgEl.innerHTML = "";
   if (rippleBoxEl) rippleBoxEl.innerHTML = "";
 
-  const blob = await blobPromise;
   teardownSessionResources(s);
 
   if (discardShort && durationMs < MIN_DURATION_MS) {
+    await s.stream?.discard?.();
     ui.rec.saving = false;
     toast(tr("recordingDiscardedUnder1S"));
     announce(tr("recordingDiscardedBecauseItWasTooShort"), { immediate: true });
@@ -511,7 +524,7 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
   const tempId = `tmp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const uploadEntry = {
     tempId,
-    recId: "",
+    recId: s.stream?.getRecId?.() || "",
     projectId: s.projectId,
     targetType: s.targetType,
     targetId: s.targetId,
@@ -525,6 +538,7 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
     progress: 0,
     error: "",
     retryFn: null,
+    discardFn: () => s.stream?.discard?.({ throwOnError: true }),
   };
   ui.rec.uploading.unshift(uploadEntry);
   renderAll();
@@ -552,12 +566,54 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
     xhr.send(mediaBlob);
   });
 
+  const markSavedUi = (recId, createdOrFinalized) => {
+    if (createdOrFinalized?.recording && createdOrFinalized?.agentPacket) {
+      detailCache.set(`${recId}:${createdOrFinalized.recording.updatedAt || ""}`, {
+        meta: createdOrFinalized.recording,
+        agentPacket: createdOrFinalized.agentPacket,
+      });
+    }
+    if (recId) {
+      ui.rec.highlightRecId = recId;
+      setTimeout(() => {
+        if (ui.rec.highlightRecId === recId) {
+          ui.rec.highlightRecId = "";
+          document.querySelector(`[data-rec-card="${CSS.escape(recId)}"]`)?.classList.remove("rec-highlight");
+        }
+      }, 650);
+    }
+    const durLabel = fmtSec(durationMs / 1000) || "00:01";
+    const savedProjectId = s.projectId;
+    const undoLabel = () => tr("recordingSaved", { durLabel });
+    const undoEntry = pushUndo({ mode: "*", label: undoLabel, ttlMs: 6000, undo: () => deleteRecordingById(savedProjectId, recId) });
+    showUndoBar(undoEntry, undoLabel, 6000);
+    announce(tr("recordingSavedDuration", { durLabel }), { immediate: true });
+  };
+
+  let fallbackBlob = null;
   const runFullSave = async () => {
     uploadEntry.status = "uploading";
     uploadEntry.error = "";
-    uploadEntry.progress = 5;
+    uploadEntry.progress = 80;
     renderAll();
 
+    if (s.stream && !fallbackBlob) {
+      const streamRes = await s.stream.finish({ durationMs });
+      if (!streamRes.fallbackToSingleShot) {
+        const recId = streamRes.recId;
+        uploadEntry.recId = recId;
+        ui.rec.uploading = ui.rec.uploading.filter((u) => u.tempId !== tempId);
+        invalidateRecordingDetail(recId);
+        if (streamRes.finalized?.state) applyState(streamRes.finalized.state, { force: true });
+        else await refreshState();
+        markSavedUi(recId, streamRes.finalized);
+        flushPendingStateAfterVoice();
+        return recId;
+      }
+      fallbackBlob = streamRes.blob;
+    }
+
+    uploadEntry.progress = 5;
     let recId = uploadEntry.recId;
     if (!recId) {
       const payload = {
@@ -579,33 +635,12 @@ export async function stopRecording({ discardShort = true, reason = "user" } = {
       const created = await send(`/api/projects/${encodeURIComponent(s.projectId)}/recordings`, "POST", payload);
       recId = created?.recording?.id || "";
       uploadEntry.recId = recId;
-      if (created?.recording && created?.agentPacket) {
-        detailCache.set(`${recId}:${created.recording.updatedAt || ""}`, {
-          meta: created.recording,
-          agentPacket: created.agentPacket,
-        });
-      }
-      // Highlight new card for 600ms if drawer is already open (NEVER force-open drawer!)
-      if (recId) {
-        ui.rec.highlightRecId = recId;
-        setTimeout(() => {
-          if (ui.rec.highlightRecId === recId) {
-            ui.rec.highlightRecId = "";
-            document.querySelector(`[data-rec-card="${CSS.escape(recId)}"]`)?.classList.remove("rec-highlight");
-          }
-        }, 650);
-      }
       if (created?.state) applyState(created.state, { force: true });
-      const durLabel = fmtSec(durationMs / 1000) || "00:01";
-      const savedProjectId = s.projectId;
-      const undoLabel = () => tr("recordingSaved", { durLabel });
-      const undoEntry = pushUndo({ mode: "*", label: undoLabel, ttlMs: 6000, undo: () => deleteRecordingById(savedProjectId, recId) });
-      showUndoBar(undoEntry, undoLabel, 6000);
-      announce(tr("recordingSavedDuration", { durLabel }), { immediate: true });
+      markSavedUi(recId, created);
     }
 
-    if (blob && blob.size > 0 && recId) {
-      const upRes = await uploadMediaBlob(recId, blob);
+    if (fallbackBlob && fallbackBlob.size > 0 && recId) {
+      const upRes = await uploadMediaBlob(recId, fallbackBlob);
       ui.rec.uploading = ui.rec.uploading.filter((u) => u.tempId !== tempId);
       invalidateRecordingDetail(recId);
       if (upRes?.state) applyState(upRes.state, { force: true });
