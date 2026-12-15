@@ -1,0 +1,7 @@
+{
+  "decisions": {
+    "AC-01": { "status": "approved", "comment": "The price and billing period now read as one line.", "updatedAt": "2026-09-04T10:00:00Z" },
+    "AC-02": { "status": "pending" },
+    "AC-03": { "status": "pending" }
+  }
+}

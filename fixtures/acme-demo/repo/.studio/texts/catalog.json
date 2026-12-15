@@ -1,0 +1,20 @@
+{
+  "items": [
+    {
+      "id": "landing-hero-copy",
+      "kind": "landing",
+      "title": "From signup to first report",
+      "subtitle": "Homepage hero and sample cohort action",
+      "lifecycleState": "open",
+      "body": "Follow a signup through to its first report. Pick a cohort to see how many people reached that step.\n\nIn our sample week, eight of twelve Monday signups saved a report by Friday. Open a row to see when it happened.\n\nOpen the sample cohort."
+    },
+    {
+      "id": "onboarding-email-01",
+      "kind": "email",
+      "title": "Your first cohort is ready",
+      "subtitle": "Welcome email after workspace creation",
+      "lifecycleState": "open",
+      "body": "Welcome to Acme Analytics. Your workspace opens on a sample week so you can try the report before connecting your own events.\n\nSelect Monday in the signup calendar. Read the total, then switch to First report to count the people who saved one by Friday.\n\nSave the cohort with a name your team will recognize. The saved view keeps the same dates."
+    }
+  ]
+}

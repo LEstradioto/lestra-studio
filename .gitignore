@@ -1,0 +1,10 @@
+node_modules/
+.DS_Store
+*.log
+studio.config.local.json
+projects/*
+!projects/_template/
+!projects/_template/**
+exports/
+tmp/
+.audit/

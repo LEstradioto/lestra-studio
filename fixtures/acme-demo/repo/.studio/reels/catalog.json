@@ -1,0 +1,29 @@
+{
+  "items": [
+    {
+      "id": "reel-launch-hook",
+      "title": "The first saved report",
+      "status": "draft",
+      "hook": "Twelve people signed up on Monday. How many saved a report?",
+      "audience": "Product teams reviewing activation",
+      "durationSec": 4,
+      "draftVideo": "reel-launch-hook.mp4",
+      "version": 1,
+      "script": "Twelve people signed up on Monday. How many saved a report? By Friday, eight had saved their first report. Four had yet to reach that step. Open the sample cohort and follow a signup through to its first report.",
+      "scenes": [
+        { "headline": "12 Monday signups", "caption": "Follow one sample cohort through Friday." },
+        { "headline": "8 first reports", "caption": "Four people have yet to save a report." },
+        { "headline": "Open the sample cohort", "caption": "Inspect the first report event." }
+      ]
+    },
+    {
+      "id": "reel-changelog-04",
+      "title": "Changelog 04 · A date you can share",
+      "status": "approved_draft",
+      "hook": "Which Friday did we review?",
+      "durationSec": 12,
+      "version": 2,
+      "script": "Open a saved cohort and choose a Friday. Copy its link. Your teammate sees the same week, even if they open it next Monday."
+    }
+  ]
+}

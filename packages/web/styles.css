@@ -1,0 +1,12 @@
+/* Lestra Studio · Component, Stage, Drawer & Responsive Styles.
+   Parts are imported in cascade order: later files override earlier ones, so do not reorder. */
+@import "./styles/base.css";
+@import "./styles/design.css";
+@import "./styles/dock.css";
+@import "./styles/reels.css";
+@import "./styles/texts.css";
+@import "./styles/views.css";
+@import "./styles/recorder.css";
+@import "./styles/layout.css";
+@import "./styles/overlays.css";
+@import "./styles/interaction.css";

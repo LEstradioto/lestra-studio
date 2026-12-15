@@ -1,0 +1,48 @@
+{
+  "name": "lestra-studio",
+  "version": "0.1.0",
+  "description": "Local-first design, copy and video review for teams and coding agents, with visual regression and Playwright journey comparisons.",
+  "license": "MIT",
+  "keywords": [
+    "design-review",
+    "visual-regression",
+    "playwright",
+    "ai-agents",
+    "copywriting",
+    "video-review",
+    "local-first"
+  ],
+  "type": "module",
+  "bin": {
+    "lestra-studio": "./bin/studio.mjs"
+  },
+  "scripts": {
+    "demo": "node scripts/run-demo.mjs",
+    "start": "node packages/server/server.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check:oss-boundary": "node scripts/check-oss-boundary.mjs",
+    "studio": "node bin/studio.mjs",
+    "render-draft": "node packages/video-engine/render-draft.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.62.1"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "files": [
+    "assets/lestra-studio-demo-poster.png",
+    "docs/",
+    "ARCHITECTURE.md",
+    "SECURITY.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "bin/",
+    "packages/",
+    "scripts/",
+    "fixtures/",
+    "projects/_template/",
+    "skills/",
+    "!**/*.tgz"
+  ]
+}

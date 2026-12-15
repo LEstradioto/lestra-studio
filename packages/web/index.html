@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0d">
+<link rel="manifest" href="./web/manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="./web/icon.svg">
+<link rel="apple-touch-icon" href="./web/icon.svg">
+<title>Lestra Studio</title>
+<script>try{if(localStorage.getItem("ls_theme")==="light")document.documentElement.dataset.theme="light"}catch{}</script>
+<link rel="stylesheet" href="./web/tokens.css">
+<link rel="stylesheet" href="./web/styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="hdr">
+    <button id="btnHq" class="mark-btn" type="button" data-i18n-tip="portfolioHq" data-tip="Portfolio HQ" data-kbd="⌥0" data-i18n-aria-label="portfolioHq" aria-label="Portfolio HQ" aria-pressed="false"></button>
+    <nav id="projTabs" class="projs" data-i18n-aria-label="projects" aria-label="Projects"></nav>
+    <div class="mob-proj-wrap">
+      <button id="btnMobileProj" class="mob-proj-btn" type="button" aria-haspopup="listbox" aria-expanded="false"></button>
+    </div>
+    <nav id="modeTabs" class="modes" data-i18n-aria-label="modes" aria-label="Modes"></nav>
+    <div class="right">
+      <button id="btnSys" class="sys-btn" type="button" data-i18n-tip="connectionAndUpdates" data-tip="Connection and updates" data-i18n-aria-label="connectionAndUpdates" aria-label="Connection and updates" aria-haspopup="dialog" aria-expanded="false"><span id="sseDot" class="live" aria-hidden="true"></span><span id="sysVerLabel" class="sys-ver-lbl" data-i18n="system">System</span></button>
+      <button id="btnTheme" class="icon-btn" type="button" data-i18n-tip="lightDarkTheme" data-tip="Light / dark theme" data-i18n-aria-label="toggleTheme" aria-label="Toggle theme"></button>
+    </div>
+  </header>
+  <main id="main"></main>
+</div>
+
+<div id="mobileProjPop" class="mob-proj-pop" role="listbox" data-i18n-aria-label="selectProject" aria-label="Select project"></div>
+<div id="sysPop" class="pop sys-pop" role="dialog" data-i18n-aria-label="systemConnectionAndUpdates" aria-label="System, connection and updates"></div>
+
+<div id="newTextModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="ntTitle">
+  <div class="modal-card" style="width:min(540px,100%)">
+    <h3 id="ntTitle" data-i18n="newTextForVoiceReview">New text for voice review</h3>
+    <input id="ntName" class="field" data-draft-key="modal:newText:name" data-i18n-placeholder="newTextTitlePlaceholder" placeholder="Title (e.g. Landing page, Technical article, Onboarding copy)">
+    <div style="display:flex;gap:8px">
+      <select id="ntKind" class="field" data-draft-key="modal:newText:kind" style="width:150px">
+        <option value="copy">Copy</option>
+        <option value="article" data-i18n="article">Article</option>
+        <option value="issue">Issue / PR (GitHub)</option>
+        <option value="spec">Spec / RFC</option>
+        <option value="email" data-i18n="email">Email</option>
+        <option value="script" data-i18n="script">Script</option>
+        <option value="landing">Landing</option>
+      </select>
+      <input id="ntSub" class="field" data-draft-key="modal:newText:sub" data-i18n-placeholder="subtitleOrContextOptional" placeholder="Subtitle or context (optional)">
+    </div>
+    <textarea id="ntBody" class="field" data-draft-key="modal:newText:body" data-draft-submit="#saveNewText" rows="9" data-i18n-placeholder="newTextBodyPlaceholder" placeholder="Paste copy, a script or an article here to hover, select passages and comment by voice…"></textarea>
+    <div style="display:flex;align-items:center;gap:8px">
+      <span class="draft-bar" data-draft-badge="modal:newText:body" hidden><span class="draft-dot" aria-hidden="true"></span><span data-i18n="draftSaved">Draft saved</span></span>
+      <span style="flex:1"></span>
+      <button id="cancelNewText" class="btn" type="button" data-i18n="cancel">Cancel</button>
+      <button id="saveNewText" class="btn primary" type="button" data-i18n="add">Add</button>
+    </div>
+  </div>
+</div>
+
+<div id="cmdModal" class="modal" role="dialog" aria-modal="true" data-i18n-aria-label="commandPalette" aria-label="Command palette">
+  <div class="cmd-card">
+    <div class="cmd-tabs" role="tablist" data-i18n-aria-label="paletteView" aria-label="Palette view">
+      <button type="button" id="cmdTabCommands" class="cmd-tab on" role="tab" aria-selected="true" data-cmd-tab="commands" data-i18n="commands">Commands <kbd>⌘K</kbd></button>
+      <button type="button" id="cmdTabJump" class="cmd-tab" role="tab" aria-selected="false" data-cmd-tab="jump" data-i18n="goTo">Go to <kbd>⌘⇧K</kbd></button>
+      <span class="cmd-tab-hint" data-i18n="tabSwitches">Tab switches</span>
+    </div>
+    <div class="cmd-head">
+      <input id="cmdInput" class="cmd-input" role="combobox" aria-expanded="true" aria-controls="cmdList" aria-autocomplete="list" data-i18n-placeholder="searchACommandOrAction" placeholder="Search a command or action…">
+      <kbd style="font:500 11px var(--mono);color:var(--ink-2)">Esc</kbd>
+    </div>
+    <div id="cmdList" class="cmd-list" role="listbox" data-i18n-aria-label="commands" aria-label="Commands"></div>
+  </div>
+</div>
+
+<div id="cheatModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cheatTitle">
+  <div class="cheat-card">
+    <div style="display:flex;align-items:center;gap:8px">
+      <h3 id="cheatTitle" style="margin:0;font-size:15px" data-i18n="keyboardShortcuts">Keyboard shortcuts</h3>
+      <span style="flex:1"></span>
+      <button id="btnToggleSingleKeys" class="chip" type="button"></button>
+      <button id="closeCheat" class="icon-btn" type="button" data-i18n-aria-label="closeShortcuts" aria-label="Close shortcuts"></button>
+    </div>
+    <div id="cheatGrid" class="cheat-grid"></div>
+  </div>
+</div>
+
+<div id="liveAnnouncer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<div id="fsHoverCard" class="fs-hover-card" aria-hidden="true"></div>
+<div id="reframeUndoBar" class="rf-undo-bar" role="status" aria-live="polite">
+  <span id="reframeUndoMsg"></span>
+  <button type="button" id="btnUndoReframe" class="btn primary" style="padding:4px 10px;font-size:12px" data-i18n="undo">Undo <kbd>⌘Z</kbd></button>
+  <button type="button" id="btnCloseReframeUndo" class="icon-btn" style="width:24px;height:24px" data-i18n-aria-label="dismiss" aria-label="Dismiss">×</button>
+</div>
+<script type="module" src="./web/app.mjs"></script>
+</body>
+</html>

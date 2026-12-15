@@ -1,0 +1,78 @@
+/* Lestra Studio · Design Tokens (dark & light themes, typography, layout metrics) */
+:root {
+  --bg: #0b0b0d;
+  --panel: #111114;
+  --panel-2: #17171b;
+  --raised: #17171b;
+  --hover: rgba(255, 255, 255, 0.055);
+  --line: rgba(255, 255, 255, 0.07);
+  --line-2: rgba(255, 255, 255, 0.13);
+  --ink: #ededef;
+  --ink-2: #a0a0a8;
+  --ink-3: #66666f;
+  --stage: #060607;
+  --glass: rgba(20, 20, 24, 0.72);
+  --accent: #c66b3d;
+  --amber: #f5a524;
+  --green: #30d158;
+  --red: #ff5a4f;
+  --diff: #e83e8c;
+  --st-todo: #7e8a9c;
+  --st-warn: #f5a524;
+  --st-done: #30d158;
+  --st-out: #d96b64;
+  --st-unread: #38bdf8;
+  --focus: #f5a524;
+  --on-pill: #0b0b0d;
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --mono: "Cascadia Code PL", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --head: 44px;
+  --drawer: 380px;
+  --rail: 0px;
+  color-scheme: dark;
+}
+@media (min-width: 900px) and (min-height: 641px) {
+  :root {
+    --rail: 68px;
+  }
+}
+@media (max-width: 899px) and (min-width: 641px) {
+  :root {
+    --head: 48px;
+  }
+}
+@media (max-width: 640px) {
+  :root {
+    --head: 76px;
+  }
+}
+[data-theme="light"] {
+  --bg: #f6f5f2;
+  --panel: #ffffff;
+  --panel-2: #f1f0ec;
+  --raised: #ffffff;
+  --hover: rgba(0, 0, 0, 0.045);
+  --line: rgba(0, 0, 0, 0.075);
+  --line-2: rgba(0, 0, 0, 0.14);
+  --ink: #1a1a1c;
+  --ink-2: #5b5b63;
+  --ink-3: #8e8e96;
+  --stage: #e9e7e2;
+  --glass: rgba(255, 255, 255, 0.78);
+  --amber: #d18a00;
+  --green: #1e9e4a;
+  --red: #d92d20;
+  --diff: #c2185b;
+  --st-todo: #64748b;
+  --st-warn: #d18a00;
+  --st-done: #1e9e4a;
+  --st-out: #c24138;
+  --st-unread: #0284c7;
+  --focus: #b45309;
+  --on-pill: #ffffff;
+  --shadow: 0 12px 40px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.07);
+  color-scheme: light;
+}

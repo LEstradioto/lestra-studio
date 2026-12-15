@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 2,
+  "title": "Onboarding v2",
+  "subtitle": "Review the first visit, report navigation and billing period for Acme Analytics.",
+  "createdAt": "2026-09-04T09:00:00Z",
+  "items": [
+    {
+      "id": "AC-01",
+      "title": "Hero & Pricing Contrast",
+      "surface": "Landing",
+      "rationale": "Separate the sample-cohort action from the plan price. Read the price and its unit together at a glance.",
+      "beforeImage": "antes/hero.png",
+      "afterImage": "depois/hero.png",
+      "eval": {
+        "status": "pass",
+        "summary": "The price and unit use dark ink on paper. The primary action uses white on pine.",
+        "rubrics": [{ "name": "Price label contrast", "pass": true, "detail": "Ink on Paper exceeds 4.5:1." }]
+      }
+    },
+    {
+      "id": "AC-02",
+      "title": "Navigation Variants",
+      "surface": "Workspace",
+      "rationale": "Choose between a persistent side rail and a compact tab row. Both keep the current cohort visible while switching reports.",
+      "beforeImage": "antes/navigation.png",
+      "afterImage": "depois/navigation-rail.png",
+      "variants": [
+        { "id": "A", "label": "Side rail", "afterImage": "depois/navigation-rail.png" },
+        { "id": "B", "label": "Top tabs", "afterImage": "depois/navigation-tabs.png" }
+      ]
+    },
+    {
+      "id": "AC-03",
+      "title": "Interactive Billing Toggle",
+      "surface": "Billing",
+      "rationale": "Switch periods and check the monthly equivalent against the amount billed. Annual billing charges $240 for twelve months.",
+      "beforeImage": "antes/billing.png",
+      "afterImage": "depois/billing.png",
+      "previewHtml": "previews/billing.html",
+      "previewViewport": "fit"
+    }
+  ]
+}

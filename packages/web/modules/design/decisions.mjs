@@ -1,0 +1,697 @@
+import { setDrawer } from "./controls.mjs";
+import { arenaHideElimByKey, arenaOptimisticByKey, itemArenaState, variantDisplayLabel, itemScopeKey } from "./arena-state.mjs";
+import { applyState, refreshState, renderAll } from "../../core/runtime.mjs";
+import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
+// Design decisions: comment autosave, approve/adjust/reject, undo of each, and voice dictation into the comment.
+/* ───────── Auto-save real-time + Undo (⌘Z) + sync de rascunhos locais ───────── */
+import {
+  STATUS_LABEL, announce, apiUrl, clearDraft, currentProject, getDraft, projPath, registerDraftBaseline, runtime,
+  send, setDraft, syncDraftBadges, toast, ui,
+} from "../../core/context.mjs";
+import { pushUndo } from "../../core/undo.mjs";
+import { triggerStripPeek } from "../../ui/filmstrip.mjs";
+import { startVoiceDictation } from "../../ui/voice.mjs";
+import { activeViewedVariant, allQueueItems, designModel, filteredItems, isInvalidCapture } from "./model.mjs";
+import { resetItemState, syncInspectorFromModel } from "./stage.mjs";
+
+const designAutoSaveTimers = new Map();
+
+const designSaveSeq = new Map();
+
+function setDesignSaveIndicator(mode, label) {
+  const el = document.getElementById("designSaveState");
+  if (!el) return;
+  el.className = `save-state ${mode || ""}`.trim();
+  el.textContent = label;
+}
+
+export function pushDesignUndo(entry) {
+  if (!entry || !entry.projectId || !entry.bundleId) return;
+  if (entry.kind === "group_decision") {
+    if (!entry.groupId || !Array.isArray(entry.previousDecisions)) return;
+  } else if (!entry.itemId) {
+    return;
+  }
+  pushUndo({
+    mode: "design",
+    undo: () => undoDesignEntry(entry),
+    // Rapid comment edits on one item coalesce within 6 seconds so Undo reverts the whole burst
+    coalesceKey: entry.kind === "comment" ? `comment::${entry.projectId}::${entry.bundleId}::${entry.itemId}` : "",
+  });
+}
+
+export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive = false, explicitText, recordUndo = true } = {}) {
+  if (!proj || !bundle || !item || item.isTechnicalPolish) return false;
+  const scopeKey = itemScopeKey(proj, bundle, item);
+  const draftKey = `design:${scopeKey}`;
+  clearTimeout(designAutoSaveTimers.get(scopeKey));
+  designAutoSaveTimers.delete(scopeKey);
+
+  const commentEl = document.getElementById("designComment");
+  const domVal = commentEl && commentEl.dataset.itemKey === scopeKey ? commentEl.value : undefined;
+  const text = explicitText !== undefined ? explicitText : (domVal !== undefined ? domVal : (getDraft(draftKey) ?? item.comment ?? ""));
+  const prevComment = item.comment || "";
+  const hasPin = Boolean(ui.pendingPin && text.trim());
+
+  if (text === prevComment && !hasPin) {
+    clearDraft(draftKey);
+    return false;
+  }
+
+  const seq = (designSaveSeq.get(scopeKey) || 0) + 1;
+  designSaveSeq.set(scopeKey, seq);
+
+  if (recordUndo && text !== prevComment) {
+    pushDesignUndo({
+      kind: "comment",
+      projectId: proj.id,
+      bundleId: bundle.id,
+      itemId: item.id,
+      prevStatus: item.decision || "pending",
+      prevComment,
+      prevVariant: item.selectedVariant || "A",
+      pairHash: item.pairHash || null,
+      round: item.round ?? null,
+    });
+  }
+
+  setDesignSaveIndicator("saving", tr("saving"));
+  // Comment-only saves intentionally omit `status` so typing while an agent pushes r2 can never re-affirm a stale approval.
+  const payload = { itemId: item.id, comment: text };
+  const url = apiUrl(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`));
+
+  if (keepalive) {
+    try {
+      fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        keepalive: true,
+        cache: "no-store",
+      }).catch(() => {});
+    } catch {}
+    return true;
+  }
+
+  try {
+    const res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
+    let pinRes = null;
+    if (hasPin) {
+      pinRes = await send(projPath(proj, "/annotations"), "POST", {
+        targetType: "bundle_item",
+        targetId: item.id,
+        bundleId: bundle.id,
+        text,
+        pin: ui.pendingPin,
+      });
+      ui.pendingPin = null;
+    }
+    // Ignore stale response if user kept typing after this request started
+    const latestEl = document.getElementById("designComment");
+    const stillMatches = !latestEl || latestEl.dataset.itemKey !== scopeKey || latestEl.value === text;
+    if (designSaveSeq.get(scopeKey) === seq && stillMatches) {
+      item.comment = text;
+      registerDraftBaseline(draftKey, text);
+      clearDraft(draftKey);
+      if (pinRes?.state) {
+        applyState(pinRes.state, { force: true });
+      } else if (res?.state) {
+        ui.state = res.state;
+        runtime.lastAppliedRevision = res.state.revision || "";
+        if (ui.pendingState && ui.pendingState.revision === res.state.revision) {
+          ui.pendingState = null;
+        }
+      }
+      if (latestEl && latestEl.dataset.itemKey === scopeKey) {
+        setDesignSaveIndicator("saved", tr("saved"));
+      }
+    }
+    return true;
+  } catch (err) {
+    setDesignSaveIndicator("err", tr("offlineSavedLocally"));
+    return false;
+  }
+}
+
+export function scheduleDesignCommentAutoSave(text) {
+  const proj = currentProject();
+  if (!proj || ui.mode !== "design") return;
+  const { bundle, item } = designModel(proj);
+  if (!bundle || !item || item.isTechnicalPolish) return;
+  const scopeKey = itemScopeKey(proj, bundle, item);
+  setDesignSaveIndicator("saving", tr("saving"));
+  clearTimeout(designAutoSaveTimers.get(scopeKey));
+  designAutoSaveTimers.set(
+    scopeKey,
+    setTimeout(() => {
+      flushDesignCommentAutoSave(proj, bundle, item, { explicitText: text });
+    }, 450)
+  );
+}
+
+export function flushActiveDesignAutoSave({ keepalive = false } = {}) {
+  const proj = currentProject();
+  if (!proj || ui.mode !== "design") return Promise.resolve(false);
+  const { bundle, item } = designModel(proj);
+  if (!bundle || !item || item.isTechnicalPolish) return Promise.resolve(false);
+  return flushDesignCommentAutoSave(proj, bundle, item, { keepalive });
+}
+
+async function undoDesignEntry(entry) {
+  const proj = (ui.state?.projects || []).find((p) => p.id === entry.projectId);
+  if (!proj) throw new Error(tr("couldNotUndo"));
+
+  if (entry.kind === "group_decision") {
+    for (const itemId of entry.appliedIds || []) {
+      const sk = `${entry.projectId}::${entry.bundleId}::${itemId}`;
+      clearTimeout(designAutoSaveTimers.get(sk));
+      designAutoSaveTimers.delete(sk);
+    }
+    const restorePayload = {
+      mode: "restore",
+      appliedAt: entry.appliedAt,
+      entries: (entry.previousDecisions || []).map((d) => ({
+        ...d,
+        expectedPairHash: entry.expectedHashes?.[d.itemId] ?? d.pairHash ?? null,
+        expectedRound: entry.expectedRounds?.[d.itemId] ?? d.round ?? null,
+      })),
+    };
+    let res;
+    try {
+      res = await send(projPath(proj, `/bundles/${encodeURIComponent(entry.bundleId)}/group-decision`), "POST", restorePayload);
+    } catch (err) {
+      if (err?.status === 409) {
+        const conflictMsg = tr("groupUndoConflict");
+        toast(conflictMsg);
+        announce(conflictMsg, { immediate: true });
+        await refreshState();
+        return false;
+      }
+      throw err;
+    }
+    const restoredIds = Array.isArray(res?.restoredIds) && res.restoredIds.length
+      ? res.restoredIds.map(String)
+      : (entry.appliedIds || []).map(String);
+    const firstId = restoredIds[0] || "";
+    ui.projectId = entry.projectId;
+    ui.mode = "design";
+    ui.bundleId = entry.bundleId;
+    ui.pinnedInFilter.design = null;
+    resetItemState();
+    const applyTarget = () => {
+      const p = currentProject();
+      const m = p ? designModel(p) : null;
+      if (!m || !firstId) return;
+      let idx = m.items.findIndex((i) => i.id === firstId);
+      if (idx < 0) {
+        const all = allQueueItems(m.bundle);
+        if (all.some((i) => i.id === firstId)) {
+          ui.bucketFilter.design = "active";
+          ui.filter = { surface: "all", status: "active", q: "" };
+          let nextItems = filteredItems(m.bundle, p);
+          idx = nextItems.findIndex((i) => i.id === firstId);
+          if (idx < 0) {
+            ui.bucketFilter.design = "all";
+            ui.filter = { surface: "all", status: "all", q: "" };
+            nextItems = filteredItems(m.bundle, p);
+            idx = nextItems.findIndex((i) => i.id === firstId);
+          }
+        }
+      }
+      if (idx >= 0) ui.designIdx = idx;
+    };
+    if (res?.state) applyState(res.state, { force: true, beforeRender: applyTarget });
+    else await refreshState(applyTarget);
+    const n = restoredIds.length;
+    const undoMsg = tr("groupUndone", { first: n, second: n === 1 ? tr("screen") : tr("screens") });
+    toast(undoMsg);
+    announce(undoMsg, { immediate: true });
+    return;
+  }
+
+  const scopeKey = `${entry.projectId}::${entry.bundleId}::${entry.itemId}`;
+  clearTimeout(designAutoSaveTimers.get(scopeKey));
+  designAutoSaveTimers.delete(scopeKey);
+  clearDraft(`design:${scopeKey}`);
+
+  const payload = entry.isTechnicalPolish
+    ? { itemId: "__technical_polish__", approved: Boolean(entry.prevApproved) }
+    : entry.kind === "comment"
+      ? {
+          itemId: entry.itemId,
+          comment: entry.prevComment ?? "",
+        }
+      : {
+          itemId: entry.itemId,
+          status: entry.prevStatus || "pending",
+          comment: entry.prevComment ?? "",
+          ...(entry.prevVariant && entry.prevStatus === "approved" ? { variant: entry.prevVariant } : {}),
+          ...(entry.prevArena
+            ? { arena: entry.prevArena }
+            : entry.hadArenaNoneChosen
+              ? { arena: { noneChosen: Boolean(entry.prevNoneChosen) } }
+              : {}),
+          ...(entry.pairHash ? { expectedPairHash: entry.pairHash } : {}),
+          ...(entry.round !== undefined && entry.round !== null ? { expectedRound: entry.round } : {}),
+        };
+
+  let res;
+  try {
+    res = await send(projPath(proj, `/bundles/${encodeURIComponent(entry.bundleId)}/decision`), "POST", payload);
+  } catch (err) {
+    if (err?.status === 409) {
+      toast(tr("theAgentUpdatedThisItemCouldNot"));
+      announce(tr("theAgentUpdatedThisItemUndoCanceled"), { immediate: true });
+      await refreshState();
+      return false;
+    }
+    throw err;
+  }
+  if (entry.prevArena || entry.hadArenaNoneChosen) {
+    const nextProj = (res?.state?.projects || []).find((p) => p.id === entry.projectId);
+    const nextBundle = nextProj?.bundles?.find((b) => b.id === entry.bundleId);
+    const nextItem = nextBundle?.items?.find((i) => i.id === entry.itemId);
+    if (nextItem?.arena && typeof nextItem.arena === "object") {
+      arenaOptimisticByKey.delete(scopeKey);
+    } else if (entry.prevArena) {
+      arenaOptimisticByKey.set(scopeKey, { ...entry.prevArena });
+    } else {
+      const prevOpt = arenaOptimisticByKey.get(scopeKey) || {};
+      arenaOptimisticByKey.set(scopeKey, { ...prevOpt, noneChosen: Boolean(entry.prevNoneChosen) });
+    }
+  }
+  const activeTa = document.getElementById("designComment");
+  if (activeTa) {
+    if (activeTa.dataset.itemKey === scopeKey) {
+      activeTa.value = entry.prevComment ?? "";
+      activeTa.dataset.focusBaseline = activeTa.value;
+      activeTa.dataset.editedSinceFocus = "0";
+    }
+    if (document.activeElement === activeTa) {
+      activeTa.blur();
+    }
+  }
+  ui.projectId = entry.projectId;
+  ui.mode = "design";
+  ui.bundleId = entry.bundleId;
+  const applyTarget = () => {
+    const p = currentProject();
+    const m = p ? designModel(p) : null;
+    const idx = m?.items?.findIndex((i) => i.id === entry.itemId) ?? -1;
+    if (idx >= 0) ui.designIdx = idx;
+  };
+  if (res?.state) applyState(res.state, { force: true, beforeRender: applyTarget });
+  else await refreshState(applyTarget);
+  toast(tr("undoneItem", { value: entry.itemId }));
+  announce(tr("undone", { value: entry.itemId }), { immediate: true });
+}
+
+// Sincroniza automaticamente rascunhos design:* presos no localStorage que ainda não foram gravados no servidor
+export async function syncPendingDesignDraftsToServer() {
+  if (!ui.state?.projects?.length) return;
+  let synced = 0;
+  for (const key of Object.keys(ui.drafts)) {
+    if (!key.startsWith("design:")) continue;
+    const text = String(ui.drafts[key] || "");
+    if (!text.trim()) continue;
+    const parts = key.slice("design:".length).split("::");
+    if (parts.length !== 3) continue;
+    const [projId, bundleId, itemId] = parts;
+    const proj = ui.state.projects.find((p) => p.id === projId);
+    const bundle = proj?.bundles?.find((b) => b.id === bundleId);
+    const item = bundle?.items?.find((i) => i.id === itemId);
+    if (!proj || !bundle || !item) continue;
+    if (String(item.comment || "").trim()) continue; // Server already has a comment; do not overwrite silently
+    try {
+      const res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", {
+        itemId: item.id,
+        comment: text,
+      });
+      item.comment = text;
+      registerDraftBaseline(key, text);
+      clearDraft(key);
+      if (res?.state) {
+        ui.state = res.state;
+        runtime.lastAppliedRevision = res.state.revision || "";
+      }
+      synced += 1;
+    } catch {}
+  }
+  if (synced > 0) {
+    toast(trCount("autoSavedPendingNote", { count: synced }));
+    renderAll();
+  }
+}
+
+export async function decide(status, { advance = false, comment, focusComment = false, preserveDraft = false, quiet = false } = {}) {
+  if (ui.mode !== "design") return;
+  const proj = currentProject();
+  const m = designModel(proj);
+  const { bundle, item, evalSignal } = m;
+  if (!bundle || !item) return;
+  if (item.isTechnicalPolish) {
+    if (status === "approved" || status === "pending") {
+      const approved = status === "approved" ? !bundle.technicalPolishApproved : false;
+      pushDesignUndo({
+        kind: "decision",
+        isTechnicalPolish: true,
+        projectId: proj.id,
+        bundleId: bundle.id,
+        itemId: "__technical_polish__",
+        prevApproved: Boolean(bundle.technicalPolishApproved),
+      });
+      await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", { itemId: "__technical_polish__", approved });
+      const msg = approved ? tr("technicalPolishApproved") : tr("technicalPolishReopened");
+      toast(msg);
+      announce(msg, { immediate: true });
+      await refreshState(() => {
+        const idx = designModel(currentProject()).items.findIndex((i) => i.id === "__technical_polish__");
+        if (idx >= 0) ui.designIdx = idx;
+      });
+    } else {
+      toast(tr("technicalPolishSupportsApproveAOrReopen"));
+    }
+    return;
+  }
+  const scopeKey = itemScopeKey(proj, bundle, item);
+  clearTimeout(designAutoSaveTimers.get(scopeKey));
+  designAutoSaveTimers.delete(scopeKey);
+  const draftKey = `design:${scopeKey}`;
+  const commentEl = document.getElementById("designComment");
+  const domComment = commentEl && commentEl.dataset.itemKey === scopeKey ? commentEl.value : undefined;
+  const text = comment ?? domComment ?? getDraft(draftKey) ?? item.comment ?? "";
+  const viewed = activeViewedVariant(item, proj, bundle);
+  const arena = itemArenaState(bundle, item, proj);
+  if ((status === "rejected" || status === "needs_changes") && item.decision === status) {
+    status = "pending";
+    advance = false;
+  }
+  const payload = { itemId: item.id, status, comment: text };
+  if (item.pairHash) payload.expectedPairHash = item.pairHash;
+  if (item.round !== undefined && item.round !== null) payload.expectedRound = item.round;
+  if (arena?.noneChosen && status !== "rejected") {
+    payload.arena = { noneChosen: false };
+  }
+  let approvedLabel = "";
+  if (status === "approved") {
+    const vs = item.variants || [];
+    const currentApprovedVariant = item.selectedVariant || vs[0]?.id || null;
+    if (item.decision === "approved" && (vs.length < 2 || viewed === currentApprovedVariant)) {
+      status = "pending";
+      payload.status = "pending";
+      advance = false;
+    }
+  }
+  if (status === "approved") {
+    if (isInvalidCapture(item)) {
+      const invalidMsg = tr("invalidCaptureBeforeApproval");
+      toast(invalidMsg);
+      announce(invalidMsg, { immediate: true });
+      return;
+    }
+    let approveVariant = viewed;
+    if (approveVariant === "before") {
+      if (arena?.favorite && !arena.eliminated.has(arena.favorite)) {
+        approveVariant = arena.favorite;
+      } else {
+        toast(tr("selectAVariantToApproveBeforeIs"));
+        announce(tr("selectAVariantToApprove"), { immediate: true });
+        return;
+      }
+    }
+    const vs = item.variants || [];
+    if (arena && approveVariant && arena.eliminated.has(approveVariant)) {
+      const liveVariant = (arena.favorite && !arena.eliminated.has(arena.favorite) ? arena.favorite : null)
+        || vs.find((v) => !arena.eliminated.has(v.id))?.id
+        || null;
+      if (liveVariant) {
+        const isHidden = Boolean(arenaHideElimByKey.get(scopeKey));
+        ui.viewedVariantByItem[scopeKey] = liveVariant;
+        syncInspectorFromModel({ resetCamera: false });
+        const blockedMsg = isHidden
+          ? tr("selectVisibleProposal")
+          : tr("restoreEliminatedProposal");
+        toast(blockedMsg);
+        announce(blockedMsg, { immediate: true });
+        return;
+      }
+    }
+    if (approveVariant) {
+      payload.variant = approveVariant;
+      if (vs.length > 1) {
+        const vIdx = vs.findIndex((v) => v.id === approveVariant);
+        if (vIdx >= 0) approvedLabel = variantDisplayLabel(item, vs[vIdx], vIdx, Boolean(arena?.blind));
+      }
+    }
+  }
+  const nextId = advance ? m.items[ui.designIdx + 1]?.id : item.id;
+  const undoEntry = {
+    kind: "decision",
+    projectId: proj.id,
+    bundleId: bundle.id,
+    itemId: item.id,
+    prevStatus: item.decision || "pending",
+    prevComment: item.comment || "",
+    prevVariant: item.selectedVariant || "A",
+    ...(arena ? {
+      prevArena: {
+        eliminated: [...arena.eliminated],
+        favorite: arena.favorite ?? null,
+        blind: Boolean(arena.blind),
+        noneChosen: Boolean(arena.noneChosen),
+      },
+      prevNoneChosen: Boolean(arena.noneChosen),
+      hadArenaNoneChosen: true,
+    } : {}),
+    pairHash: item.pairHash || null,
+    round: item.round ?? null,
+  };
+
+  const prevPin = ui.pinnedInFilter.design;
+  if (!advance) {
+    // Pin before POST so an arriving SSE snapshot cannot briefly swap the active item out of a filtered queue.
+    ui.pinnedInFilter.design = { projId: proj.id, bundleId: bundle.id, itemId: item.id };
+  }
+
+  let res;
+  try {
+    res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
+  } catch (err) {
+    ui.pinnedInFilter.design = prevPin;
+    if (err?.status === 409) {
+      const conflictMsg = err?.code === "INVALID_CAPTURE"
+        ? tr("invalidCaptureBeforeApproval")
+        : err?.code === "STALE_ITEM"
+          ? tr("staleItemOnDecision")
+          : tr("staleItemOnDecision");
+      toast(conflictMsg);
+      announce(conflictMsg, { immediate: true });
+      await refreshState();
+      return;
+    }
+    throw err;
+  }
+
+  if (arena?.noneChosen && status !== "rejected") {
+    const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
+    const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
+    const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
+    if (nextItem?.arena && typeof nextItem.arena === "object") {
+      arenaOptimisticByKey.delete(scopeKey);
+    } else {
+      const prevOpt = arenaOptimisticByKey.get(scopeKey) || {};
+      arenaOptimisticByKey.set(scopeKey, { ...prevOpt, noneChosen: false });
+    }
+  }
+
+  if (advance) {
+    ui.pinnedInFilter.design = null;
+  }
+  pushDesignUndo(undoEntry);
+  if (ui.pendingPin && text.trim()) {
+    await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
+  }
+  if (!preserveDraft) clearDraft(draftKey);
+  if (advance) resetItemState();
+  else ui.pendingPin = null;
+
+  let msg = STATUS_LABEL[status] || status;
+  if (status === "approved" && approvedLabel) {
+    msg = evalSignal?.alertsCount > 0
+      ? tr("approvedAlert", { approvedLabel, second: evalSignal.alertsCount, third: evalSignal.alertsCount > 1 ? "s" : "" })
+      : tr("approvedVariant", { approvedLabel });
+  } else if (status === "approved" && evalSignal?.alertsCount > 0) {
+    msg = tr("approvedWithAlert", { first: evalSignal.alertsCount, second: evalSignal.alertsCount > 1 ? "s" : "" });
+  }
+  if (!quiet || (status === "approved" && (evalSignal?.alertsCount > 0 || Boolean(approvedLabel))) || status === "rejected") {
+    toast(status === "rejected" ? tr("rejectedZToUndo") : msg);
+  }
+  announce(msg, { immediate: true });
+
+  await refreshState(() => {
+    const idx = nextId ? designModel(currentProject()).items.findIndex((i) => i.id === nextId) : -1;
+    if (idx >= 0) ui.designIdx = idx;
+  });
+  if (advance) triggerStripPeek("design");
+  if (focusComment) {
+    requestAnimationFrame(() => {
+      const ta = document.getElementById("designComment");
+      if (ta) {
+        ta.focus({ preventScroll: true });
+        try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
+      }
+    });
+  }
+}
+
+export async function requestAdjustAndComment({ quiet = false } = {}) {
+  if (ui.mode !== "design") return;
+  const proj = currentProject();
+  const { bundle, item } = designModel(proj);
+  if (!bundle || !item || item.isTechnicalPolish) return;
+  if (item.decision === "needs_changes") {
+    await decide("pending", { advance: false, preserveDraft: true, quiet });
+    return;
+  }
+  setDrawer(true, true, { instant: quiet });
+  await decide("needs_changes", { advance: false, focusComment: true, preserveDraft: true, quiet });
+}
+
+export async function decideNone() {
+  if (ui.mode !== "design") return;
+  const proj = currentProject();
+  const m = proj ? designModel(proj) : null;
+  const { bundle, item } = m || {};
+  if (!bundle || !item || item.isTechnicalPolish || (item.variants?.length || 0) < 2) return;
+  const scopeKey = itemScopeKey(proj, bundle, item);
+  clearTimeout(designAutoSaveTimers.get(scopeKey));
+  designAutoSaveTimers.delete(scopeKey);
+  const draftKey = `design:${scopeKey}`;
+  const commentEl = document.getElementById("designComment");
+  const domComment = commentEl && commentEl.dataset.itemKey === scopeKey ? commentEl.value : undefined;
+  const text = domComment ?? getDraft(draftKey) ?? item.comment ?? "";
+  const arena = itemArenaState(bundle, item, proj);
+
+  const payload = {
+    itemId: item.id,
+    status: "rejected",
+    comment: text,
+    arena: { noneChosen: true },
+  };
+  if (item.pairHash) payload.expectedPairHash = item.pairHash;
+  if (item.round !== undefined && item.round !== null) payload.expectedRound = item.round;
+
+  const undoEntry = {
+    kind: "decision",
+    projectId: proj.id,
+    bundleId: bundle.id,
+    itemId: item.id,
+    prevStatus: item.decision || "pending",
+    prevComment: item.comment || "",
+    prevVariant: item.selectedVariant || "A",
+    ...(arena ? {
+      prevArena: {
+        eliminated: [...arena.eliminated],
+        favorite: arena.favorite ?? null,
+        blind: Boolean(arena.blind),
+        noneChosen: Boolean(arena.noneChosen),
+      },
+    } : {}),
+    prevNoneChosen: Boolean(arena?.noneChosen),
+    hadArenaNoneChosen: true,
+    pairHash: item.pairHash || null,
+    round: item.round ?? null,
+  };
+
+  const prevPin = ui.pinnedInFilter.design;
+  const prevOpt = arenaOptimisticByKey.has(scopeKey) ? arenaOptimisticByKey.get(scopeKey) : undefined;
+  ui.pinnedInFilter.design = { projId: proj.id, bundleId: bundle.id, itemId: item.id };
+  arenaOptimisticByKey.set(scopeKey, {
+    eliminated: [...(arena?.eliminated || [])],
+    favorite: null,
+    blind: Boolean(arena?.blind),
+    noneChosen: true,
+  });
+
+  let res;
+  try {
+    res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
+  } catch (err) {
+    ui.pinnedInFilter.design = prevPin;
+    if (prevOpt === undefined) arenaOptimisticByKey.delete(scopeKey);
+    else arenaOptimisticByKey.set(scopeKey, prevOpt);
+    if (err?.status === 409) {
+      const conflictMsg = tr("staleItemOnDecision");
+      toast(conflictMsg);
+      announce(conflictMsg, { immediate: true });
+      await refreshState();
+      return;
+    }
+    throw err;
+  }
+
+  const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
+  const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
+  const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
+  if (nextItem?.arena && typeof nextItem.arena === "object") {
+    arenaOptimisticByKey.delete(scopeKey);
+  }
+
+  pushDesignUndo(undoEntry);
+  if (ui.pendingPin && text.trim()) {
+    await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
+  }
+  clearDraft(draftKey);
+  ui.pendingPin = null;
+
+  const msg = tr("noProposalSelectedZToUndo");
+  toast(msg);
+  announce(tr("noProposalSelected"), { immediate: true });
+
+  await refreshState(() => {
+    const idx = designModel(currentProject()).items.findIndex((i) => i.id === item.id);
+    if (idx >= 0) ui.designIdx = idx;
+  });
+}
+
+export function startDesignVoiceDictation() {
+  if (ui.mode !== "design") return;
+  if (ui.recording && ui.recognition) {
+    ui.recognition.stop();
+    return;
+  }
+  const proj = currentProject();
+  const { bundle, item } = designModel(proj);
+  if (!bundle || !item || item.isTechnicalPolish) return;
+  const scopeKey = itemScopeKey(proj, bundle, item);
+  const designDraftKey = `design:${scopeKey}`;
+  setDrawer(true, false);
+  const drawerBtn = document.getElementById("btnDictateDesignNote");
+  const dockBtn = document.getElementById("btnVoiceDesign");
+  startVoiceDictation(async (txt) => {
+    const clean = String(txt || "").trim();
+    if (!clean) return;
+    const ta = document.getElementById("designComment");
+    const curVal = ta && ta.dataset.itemKey === scopeKey ? ta.value : (getDraft(designDraftKey) ?? item.comment ?? "");
+    const nextVal = [curVal.trim(), clean].filter(Boolean).join(" ");
+    setDraft(designDraftKey, nextVal, item.comment ?? "");
+    if (ta && ta.dataset.itemKey === scopeKey) {
+      ta.value = nextVal;
+      ta.dataset.focusBaseline = nextVal;
+      ta.dataset.editedSinceFocus = "0";
+      ta.focus({ preventScroll: true });
+      try { ta.setSelectionRange(nextVal.length, nextVal.length); } catch {}
+    }
+    syncDraftBadges();
+    const stEl = document.getElementById("designVoiceStatus");
+    if (stEl) {
+      stEl.textContent = tr("transcribed");
+      stEl.hidden = false;
+      clearTimeout(stEl._t);
+      stEl._t = setTimeout(() => { if (document.contains(stEl)) stEl.hidden = true; }, 3500);
+    }
+    await flushDesignCommentAutoSave(proj, bundle, item, { explicitText: nextVal });
+    toast(tr("transcriptSavedInTheNote"));
+    announce(tr("transcriptSavedInTheNote"), { immediate: true });
+  }, drawerBtn || dockBtn, { mirrorBtns: drawerBtn && dockBtn ? [dockBtn] : [] });
+}

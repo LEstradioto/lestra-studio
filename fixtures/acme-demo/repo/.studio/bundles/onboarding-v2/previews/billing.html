@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Team plan · Acme Analytics</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #f7f8f3; color: #162c29; font: 1rem/1.5 system-ui, sans-serif }
+    main { max-width: 28rem; margin: clamp(1rem, 8vh, 5rem) auto; padding: 1.5rem }
+    header { font-weight: 600; color: #465d56 }
+    h1 { margin: 1.5rem 0 .25rem; font-size: 2.25rem; line-height: 1.15 }
+    p { margin: .5rem 0 1rem }
+    fieldset { margin: 1.5rem 0; border: 0; padding: 0 }
+    legend { margin-bottom: .5rem; font-weight: 600 }
+    label { display: inline-flex; gap: .4rem; align-items: center; margin: .15rem 0; padding: .6rem .85rem; border: 1px solid #465d56; border-radius: .4rem; cursor: pointer }
+    label:has(:checked) { background: #dceee3 }
+    input { accent-color: #145b47 }
+    label:focus-within { outline: 3px solid #145b47; outline-offset: 3px }
+    output { display: block; border-top: 1px solid #465d56; padding-top: 1rem }
+    strong { font-size: 2.25rem; font-variant-numeric: tabular-nums }
+    small { display: block; color: #465d56; font-size: 1rem }
+  </style>
+</head>
+<body>
+  <main>
+    <header>Acme Analytics</header>
+    <h1>Team plan</h1>
+    <p>Shared cohorts and saved reports for your team.</p>
+    <fieldset>
+      <legend>Billing period</legend>
+      <label><input type="radio" name="period" value="monthly" checked>Monthly</label>
+      <label><input type="radio" name="period" value="annual">Annual</label>
+    </fieldset>
+    <output aria-live="polite"><strong>$24</strong> / month <small>$24 billed each month.</small></output>
+  </main>
+  <script>
+    document.querySelector("fieldset").addEventListener("change", (event) => {
+      const annual = event.target.value === "annual";
+      document.querySelector("output strong").textContent = annual ? "$20" : "$24";
+      document.querySelector("output small").textContent = annual ? "$240 billed each year." : "$24 billed each month.";
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+{
+  "id": "example-project",
+  "name": "Example Project",
+  "tagline": "A short product description",
+  "repoPath": "/path/to/your-product-repo",
+  "brand": {
+    "logoPath": "",
+    "palette": {
+      "primary": "#3B82F6",
+      "primaryDark": "#1D4ED8",
+      "bg": "#FAF8F4",
+      "surface": "#FFFFFF",
+      "ink": "#1F2328",
+      "muted": "#5C636E",
+      "ok": "#1F7A52",
+      "warn": "#B86B11"
+    },
+    "fonts": {
+      "display": "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif",
+      "body": "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif",
+      "mono": "'Cascadia Code PL', ui-monospace, SFMono-Regular, monospace"
+    },
+    "voice": {
+      "draftTts": "",
+      "finalProvider": "",
+      "finalVoiceName": ""
+    }
+  },
+  "compliance": {
+    "forbiddenTerms": [],
+    "forbiddenPairs": [],
+    "rulesRef": ""
+  },
+  "integrations": {}
+}

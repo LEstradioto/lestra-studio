@@ -1,0 +1,184 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { resolveInside } from "../core/storage.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const WEB_DIR = path.resolve(__dirname, "..", "web");
+export const WEB_INDEX = path.join(WEB_DIR, "index.html");
+const INSPECTOR_DIR = path.resolve(__dirname, "..", "inspector", "src");
+
+const MIME = {
+  ".htm": "text/html; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+  ".ttf": "font/ttf",
+  ".md": "text/markdown; charset=utf-8",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".mp3": "audio/mpeg",
+};
+
+export const NO_CACHE = {
+  "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+  Pragma: "no-cache",
+  Expires: "0",
+};
+
+export function readBody(req, limitBytes = 20 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      if (total > limitBytes) return;
+      total += chunk.length;
+      if (total > limitBytes) {
+        chunks.length = 0;
+        reject(Object.assign(new Error("Payload too large"), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+function requireJson(req) {
+  const mime = (req.headers["content-type"] || "").split(";", 1)[0].trim().toLowerCase();
+  if (mime !== "application/json") {
+    throw Object.assign(new Error("Content-Type must be application/json"), { statusCode: 415 });
+  }
+}
+
+export function guardApiRequest(req, pathname, config) {
+  if (!/^\/api(?:\/|$)/.test(pathname) || ["GET", "HEAD"].includes(req.method)) return;
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    const port = req.socket.localPort;
+    const allowed = new Set(["127.0.0.1", "localhost", "[::1]"].map(host => new URL(`http://${host}:${port}`).origin));
+    if (config.publicUrl) allowed.add(new URL(config.publicUrl).origin);
+    if (config.trustProxy === true) {
+      const proto = req.headers["x-forwarded-proto"];
+      const host = req.headers["x-forwarded-host"];
+      if (["http", "https"].includes(proto) && /^[a-z0-9.:[\]-]+$/i.test(host || "")) {
+        allowed.add(`${proto}://${host}`);
+      }
+    }
+    if (!allowed.has(origin)) throw Object.assign(new Error("Cross-origin request blocked"), { statusCode: 403 });
+  }
+  const binary = req.method === "POST" && (pathname === "/api/voice/transcribe" ||
+    /^\/api\/projects\/[^/]+\/(annotations\/voice|recordings\/[^/]+\/media)$/.test(pathname));
+  if (!binary) return requireJson(req);
+  if (!/^(audio|video)\/[\w.+-]+(?:;|$)/i.test(req.headers["content-type"] || "")) {
+    throw Object.assign(new Error("Expected audio or video media"), { statusCode: 415 });
+  }
+}
+
+export async function readJsonBody(req, limit = 2 * 1024 * 1024) {
+  requireJson(req);
+  const buf = await readBody(req, limit);
+  if (!buf.length) return {};
+  return JSON.parse(buf.toString("utf8"));
+}
+
+export function sendJson(res, status, obj) {
+  const buf = Buffer.from(JSON.stringify(obj), "utf8");
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": String(buf.length), ...NO_CACHE });
+  res.end(buf);
+}
+
+export function streamFileWithRanges(req, res, filePath, { allRanges = false, mime } = {}) {
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = mime || MIME[ext] || "application/octet-stream";
+  const range = req.headers.range;
+  function stream(options) {
+    const input = fs.createReadStream(filePath, options);
+    res.once("close", () => input.destroy());
+    input.once("error", error => res.destroy(error));
+    input.pipe(res);
+  }
+
+  if (range && (allRanges || ext === ".mp4" || ext === ".webm" || ext === ".m4a" || ext === ".wav" || ext === ".ogg" || ext === ".mp3")) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+    if (m && (m[1] || m[2])) {
+      const start = m[1] ? Number(m[1]) : Math.max(0, stat.size - Number(m[2]));
+      const end = m[1] && m[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+      if (start <= end && start < stat.size) {
+        res.writeHead(206, {
+          "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(end - start + 1),
+          "Content-Type": contentType,
+          "Cache-Control": "no-cache",
+        });
+        if (req.method === "HEAD") return res.end();
+        stream({ start, end });
+        return;
+      }
+    }
+    if (allRanges) {
+      res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+      return res.end();
+    }
+  }
+  res.writeHead(200, {
+    "Content-Type": contentType,
+    "Content-Length": String(stat.size),
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+  });
+  if (req.method === "HEAD") return res.end();
+  stream();
+}
+
+export const STATIC_ASSETS = {
+  web: { root: WEB_DIR, extensions: new Set([".css", ".mjs", ".js", ".svg", ".json", ".webmanifest"]) },
+  inspector: { root: INSPECTOR_DIR, extensions: new Set([".mjs", ".js"]) },
+};
+
+export function serveUiAsset(req, res, area, encodedPath) {
+  let rel;
+  try {
+    rel = decodeURIComponent(encodedPath);
+  } catch {
+    return sendJson(res, 400, { error: "Invalid asset path" });
+  }
+  const { root, extensions } = STATIC_ASSETS[area];
+  const ext = path.extname(rel);
+  if (rel.includes("..") || rel.includes("\\") || rel.includes("\0") || path.isAbsolute(rel) || !extensions.has(ext)) {
+    return sendJson(res, 404, { error: "Asset not found" });
+  }
+  try {
+    const target = fs.realpathSync(resolveInside(root, rel));
+    resolveInside(fs.realpathSync(root), target);
+    const stat = fs.statSync(target);
+    if (!stat.isFile() || !extensions.has(path.extname(target))) return sendJson(res, 404, { error: "Asset not found" });
+    const body = req.method === "HEAD" ? undefined : fs.readFileSync(target);
+    res.writeHead(200, {
+      "Content-Type": MIME[ext],
+      "Content-Length": body?.length ?? stat.size,
+      "Cache-Control": "no-cache",
+    });
+    return res.end(body);
+  } catch {
+    return sendJson(res, 404, { error: "Asset not found" });
+  }
+}
