@@ -784,3 +784,93 @@ test("optional real Playwright capture smoke test when Playwright is installed o
   assert.ok(cap.headerBox && cap.headerBox.height === 48);
   assert.match(String(cap.ariaSnapshot || ""), /Real Capture/);
 });
+
+test("loadVisualConfig inherits top-level defaults and supports runtime baseUrl override", () => {
+  const cfg = loadVisualConfig(
+    {
+      baseUrl: "http://127.0.0.1:3000",
+      waitMs: 400,
+      removeSelectors: ["#chat-widget", "#cookie-banner"],
+      hideSelectors: [".live-clock"],
+      blockUrls: ["analytics.example"],
+      scenarios: [
+        { id: "home", path: "/" },
+        {
+          id: "pricing",
+          path: "/pricing",
+          waitMs: 150,
+          removeSelectors: ["#cookie-banner", "#promo-bar"],
+          blockUrls: ["fonts.example"],
+        },
+      ],
+    },
+    process.cwd(),
+    { baseUrl: "https://staging.example.test" }
+  );
+
+  assert.equal(cfg.baseUrl, "https://staging.example.test");
+  assert.equal(cfg.scenarios[0].url, "https://staging.example.test/");
+  assert.equal(cfg.scenarios[0].waitMs, 400);
+  assert.deepEqual(cfg.scenarios[0].removeSelectors, ["#chat-widget", "#cookie-banner"]);
+  assert.deepEqual(cfg.scenarios[0].hideSelectors, [".live-clock"]);
+  assert.deepEqual(cfg.scenarios[0].blockUrls, ["analytics.example"]);
+
+  assert.equal(cfg.scenarios[1].url, "https://staging.example.test/pricing");
+  assert.equal(cfg.scenarios[1].waitMs, 150);
+  assert.deepEqual(cfg.scenarios[1].removeSelectors, ["#chat-widget", "#cookie-banner", "#promo-bar"]);
+  assert.deepEqual(cfg.scenarios[1].blockUrls, ["analytics.example", "fonts.example"]);
+});
+
+test("real Playwright full-page capture loads below-the-fold loading=lazy images", async (t) => {
+  let pw;
+  try {
+    pw = await resolvePlaywright();
+  } catch {
+    t.skip("Playwright not installed in this environment");
+    return;
+  }
+
+  let browser;
+  try {
+    browser = await pw.chromium.launch({ headless: true });
+  } catch (err) {
+    t.skip(`Playwright chromium binary unavailable: ${err.message}`);
+    return;
+  }
+  t.after(() => browser.close().catch(() => {}));
+
+  const lazyPng = makePng(120, 120, [220, 38, 38, 255]);
+  let lazyRequested = 0;
+  const server = http.createServer((req, res) => {
+    if (req.url === "/lazy.png") {
+      lazyRequested += 1;
+      res.writeHead(200, { "content-type": "image/png", "content-length": String(lazyPng.length) });
+      res.end(lazyPng);
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><body style="margin:0;background:#fff">
+      <div style="height:2600px;background:#f8fafc">Top spacer</div>
+      <img id="belowFold" src="/lazy.png" loading="lazy" width="120" height="120" alt="Lazy target" style="display:block">
+    </body></html>`);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const cap = await captureScenarioEntry(
+    {
+      id: "lazy_chromium_desktop",
+      url: `http://127.0.0.1:${port}/`,
+      browser: "chromium",
+      viewport: { name: "desktop", width: 320, height: 300, scale: 1 },
+      scale: 1,
+      fullPage: true,
+    },
+    { browser, sampleDelayMs: 20 }
+  );
+
+  assert.equal(cap.ok, true);
+  assert.ok(lazyRequested >= 1, "expected below-the-fold loading=lazy image to be requested before screenshot");
+  assert.ok(cap.height >= 2700, `expected tall full-page screenshot, got height=${cap.height}`);
+});

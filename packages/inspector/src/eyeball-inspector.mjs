@@ -19,7 +19,7 @@ import {
 
 const BaseHTMLElement = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
 
-const PRELOAD_CACHE_MAX = 24;
+const PRELOAD_CACHE_MAX = 10;
 const IDLE_HIDE_MS = 2500;
 
 function isReducedMotion() {
@@ -58,6 +58,9 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     this._naturalDims = { width: 0, height: 0 };
     this._camera = createCamera();
     this._preloadCache = new Map();
+    this._preloadGen = 0;
+    this._preloadQueue = [];
+    this._preloadRunning = false;
     this._rafId = 0;
     this._gestureClearTimer = null;
     this._idleTimer = null;
@@ -362,39 +365,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
 
   /* ── Public Imperative API ── */
 
-  setItem(item, { resetCamera = true } = {}) {
-    const prevId = this._item?.id;
-    const itemChanged = prevId !== item?.id;
-    this._item = item || null;
-    if (itemChanged) {
-      this._naturalDims = {
-        width: item?.dimensions?.after?.w || item?.dimensions?.after?.width || item?.dimensions?.before?.w || item?.dimensions?.before?.width || 0,
-        height: item?.dimensions?.after?.h || item?.dimensions?.after?.height || item?.dimensions?.before?.h || item?.dimensions?.before?.height || 0,
-      };
-      this._lastBandKey = "";
-      this.stopAutoPanic();
-      this._state.show = "after";
-      this._state.evalHighlightBbox = null;
-      this._state.anchorId = item?.anchorId || (item?.beforeUrl ? "before" : item?.previousRoundUrl ? "__prev_round__" : "before");
-      this._state.candidateId = item?.selectedVariant || item?.variants?.[0]?.id || null;
-      if (resetCamera) {
-        this._camera.fit();
-        this._state.zoom = 1;
-      }
-      // Auto-enable bands when shift >= 8px with high confidence (only when Columns are not active)
-      const manifest = this._activeBands();
-      this._state.bands = Boolean(!this._state.columns && manifest && Math.abs(manifest.netDeltaHeight || 0) >= 8 && (manifest.matchedRatio ?? 1) >= 0.5);
-    } else if (item) {
-      if (item.anchorId) this._state.anchorId = item.anchorId;
-      if (item.selectedVariant && !this._state.candidateId) this._state.candidateId = item.selectedVariant;
-    }
-
-    this._syncDomState();
-    this._measureRects();
-    this._schedulePaint();
-  }
-
-  setState(partial = {}, reason = "state") {
+  _applyStatePatch(partial = {}, reason = "state") {
     const prevLens = this._state.lens;
     const prevOverlayMode = this._state.overlayMode;
     const prevAutoPanicMs = this._state.autoPanicMs;
@@ -424,6 +395,50 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     if (partial.lens && partial.lens !== prevLens && partial.lens !== "panic") {
       this.stopAutoPanic({ silent: true });
     }
+  }
+
+  setItem(item, { resetCamera = true, state = null } = {}) {
+    const prevId = this._item?.id;
+    const itemChanged = prevId !== item?.id;
+    this._item = item || null;
+    if (state && typeof state === "object") {
+      this._applyStatePatch(state, "host-sync");
+    }
+    if (itemChanged) {
+      this._preloadGen += 1;
+      this._preloadQueue = [];
+      this._cancelPreloadWait?.();
+      this._naturalDims = {
+        width: item?.dimensions?.after?.w || item?.dimensions?.after?.width || item?.dimensions?.before?.w || item?.dimensions?.before?.width || 0,
+        height: item?.dimensions?.after?.h || item?.dimensions?.after?.height || item?.dimensions?.before?.h || item?.dimensions?.before?.height || 0,
+      };
+      this._lastBandKey = "";
+      this.stopAutoPanic();
+      this._state.show = state?.show ?? "after";
+      this._state.evalHighlightBbox = null;
+      this._state.anchorId = state?.anchorId || item?.anchorId || (item?.beforeUrl ? "before" : item?.previousRoundUrl ? "__prev_round__" : "before");
+      this._state.candidateId = state?.candidateId ?? item?.selectedVariant ?? item?.variants?.[0]?.id ?? null;
+      if (resetCamera) {
+        this._camera.fit();
+        this._state.zoom = 1;
+      }
+      // Auto-enable bands when shift >= 8px with high confidence (only when Columns are not active)
+      const manifest = this._activeBands();
+      this._state.bands = state?.bands !== undefined
+        ? Boolean(state.bands && !this._state.columns)
+        : Boolean(!this._state.columns && manifest && Math.abs(manifest.netDeltaHeight || 0) >= 8 && (manifest.matchedRatio ?? 1) >= 0.5);
+    } else if (item && !state) {
+      if (item.anchorId) this._state.anchorId = item.anchorId;
+      if (item.selectedVariant && !this._state.candidateId) this._state.candidateId = item.selectedVariant;
+    }
+
+    this._syncDomState();
+    this._measureRects();
+    this._schedulePaint();
+  }
+
+  setState(partial = {}, reason = "state") {
+    this._applyStatePatch(partial, reason);
     this._syncDomState();
     this._schedulePaint();
     this._emit("eyeball-change", { state: this.getState(), reason });
@@ -758,18 +773,90 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     }
   }
 
-  preloadUrls(urls = []) {
-    if (typeof Image === "undefined") return;
+  preloadUrls(urls = [], { immediate = false } = {}) {
+    if (typeof Image === "undefined" || !Array.isArray(urls) || !urls.length) return;
+    const activeSrc = this._els?.imgCand?.getAttribute("src") || "";
+    const fresh = [];
     for (const url of urls) {
-      if (!url || this._preloadCache.has(url)) continue;
-      const img = new Image();
-      img.decoding = "async";
-      img.src = url;
-      const entry = { img, promise: typeof img.decode === "function" ? img.decode().catch(() => {}) : Promise.resolve() };
-      this._preloadCache.set(url, entry);
-      if (this._preloadCache.size > PRELOAD_CACHE_MAX) {
-        const oldestKey = this._preloadCache.keys().next().value;
-        this._preloadCache.delete(oldestKey);
+      if (!url || url === activeSrc) continue;
+      if (this._preloadCache.has(url)) {
+        // Touch LRU entry so recently relevant neighbors stay decoded
+        const existing = this._preloadCache.get(url);
+        this._preloadCache.delete(url);
+        this._preloadCache.set(url, existing);
+        continue;
+      }
+      if (!fresh.includes(url)) fresh.push(url);
+    }
+    if (!fresh.length) return;
+    if (immediate) {
+      this._preloadQueue = [...fresh, ...this._preloadQueue.filter((u) => !fresh.includes(u))];
+      this._cancelPreloadWait?.();
+    } else {
+      this._preloadQueue = fresh;
+    }
+    this._drainPreloadQueue(immediate);
+  }
+
+  _waitForActiveImage(gen) {
+    const imgCand = this._els?.imgCand;
+    if (!imgCand || !imgCand.getAttribute("src") || (imgCand.complete && imgCand.naturalWidth > 0)) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this._cancelPreloadWait === done) this._cancelPreloadWait = null;
+        imgCand.removeEventListener("load", done);
+        imgCand.removeEventListener("error", done);
+        resolve();
+      };
+      this._cancelPreloadWait = done;
+      const timer = setTimeout(done, 2500);
+      imgCand.addEventListener("load", done, { once: true });
+      imgCand.addEventListener("error", done, { once: true });
+      if (gen !== this._preloadGen) done();
+    });
+  }
+
+  async _drainPreloadQueue(immediate = false) {
+    if (this._preloadRunning) return;
+    this._preloadRunning = true;
+    const gen = this._preloadGen;
+    try {
+      if (!immediate) {
+        await this._waitForActiveImage(gen);
+      }
+      while (this._preloadQueue.length > 0 && gen === this._preloadGen) {
+        const url = this._preloadQueue.shift();
+        if (!url || this._preloadCache.has(url)) continue;
+        const img = new Image();
+        img.decoding = "async";
+        try { img.fetchPriority = "low"; } catch {}
+        img.src = url;
+        const promise = typeof img.decode === "function"
+          ? img.decode().catch(() => {})
+          : new Promise((r) => {
+              if (img.complete) r();
+              else {
+                img.addEventListener("load", r, { once: true });
+                img.addEventListener("error", r, { once: true });
+              }
+            });
+        this._preloadCache.set(url, { img, promise });
+        if (this._preloadCache.size > PRELOAD_CACHE_MAX) {
+          const oldestKey = this._preloadCache.keys().next().value;
+          this._preloadCache.delete(oldestKey);
+        }
+        await promise;
+      }
+    } finally {
+      this._preloadRunning = false;
+      if (this._preloadQueue.length > 0) {
+        this._drainPreloadQueue(false);
       }
     }
   }

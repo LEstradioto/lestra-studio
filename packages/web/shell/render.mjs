@@ -354,10 +354,55 @@ export function renderAll() {
   if (existingDesignTrack && ui.mode === "design") {
     const freshTrack = document.getElementById("designStripTrack");
     if (!languageChanged && freshTrack && freshTrack.dataset.stripSig === existingDesignTrack.dataset.stripSig) {
-      freshTrack.replaceWith(existingDesignTrack);
-      existingDesignTrack.querySelectorAll("[data-design-idx]").forEach((btn) => {
-        btn.classList.toggle("on", Number(btn.dataset.designIdx) === ui.designIdx);
+      const freshByIdx = new Map();
+      freshTrack.querySelectorAll("[data-design-idx]").forEach((btn) => {
+        freshByIdx.set(btn.dataset.designIdx, btn);
       });
+      existingDesignTrack.querySelectorAll("[data-design-idx]").forEach((btn) => {
+        const freshBtn = freshByIdx.get(btn.dataset.designIdx);
+        btn.classList.toggle("on", Number(btn.dataset.designIdx) === ui.designIdx);
+        if (!freshBtn) return;
+        const bkt = freshBtn.dataset.bkt || "";
+        const unread = freshBtn.dataset.unread === "1";
+        const hasAlert = freshBtn.dataset.alert === "1";
+        if (btn.dataset.bkt !== bkt) {
+          btn.dataset.bkt = bkt;
+          btn.classList.toggle("out", bkt === "out");
+          btn.classList.toggle("unchanged", bkt === "unchanged");
+          const dot = btn.querySelector(".fs-dot");
+          if (dot) dot.className = `fs-dot dot ${bkt}`;
+        }
+        if (btn.dataset.unread !== (unread ? "1" : "0")) {
+          btn.dataset.unread = unread ? "1" : "0";
+          btn.classList.toggle("is-unread", unread);
+          const uDot = btn.querySelector(".fs-unread-dot");
+          if (unread && !uDot) {
+            const el = document.createElement("span");
+            el.className = "fs-unread-dot";
+            el.setAttribute("aria-hidden", "true");
+            btn.appendChild(el);
+          } else if (!unread && uDot) {
+            uDot.remove();
+          }
+        }
+        if (btn.dataset.alert !== (hasAlert ? "1" : "0")) {
+          btn.dataset.alert = hasAlert ? "1" : "0";
+          const aDot = btn.querySelector(".fs-alert-dot");
+          if (hasAlert && !aDot) {
+            const el = document.createElement("span");
+            el.className = "fs-alert-dot";
+            el.setAttribute("aria-hidden", "true");
+            btn.appendChild(el);
+          } else if (!hasAlert && aDot) {
+            aDot.remove();
+          }
+        }
+        const nextLabel = freshBtn.getAttribute("aria-label");
+        if (nextLabel && btn.getAttribute("aria-label") !== nextLabel) {
+          btn.setAttribute("aria-label", nextLabel);
+        }
+      });
+      freshTrack.replaceWith(existingDesignTrack);
     }
   }
   if (existingReelTrack && ui.mode === "reels") {

@@ -159,26 +159,35 @@ async function inspect(options) {
   if (!targetRef) return block(localBlock || "Unable to inspect release refs");
   const toOid = await git("rev-parse", "--verify", targetRef + "^{commit}");
   if (!toOid) return block(localBlock || "No update target ref");
-  const [distance, latestSha, pkg, history] = await Promise.all([
+  const [distance, latestSha, pkg, history, fromTree, toTree] = await Promise.all([
     git("rev-list", "--left-right", "--count", fromOid + "..." + toOid), git("rev-parse", "--short", toOid),
     stableTag ? null : git("show", toOid + ":package.json"),
     git("log", "-12", "--format=%h%x00%cI%x00%s", fromOid + ".." + toOid),
+    git("rev-parse", "--verify", fromOid + "^{tree}"),
+    git("rev-parse", "--verify", toOid + "^{tree}"),
   ]);
   if (!distance || !latestSha || history === null) return block(localBlock || "Unable to compare update target");
   const [ahead, behind] = distance.split(/\s+/).map(Number);
+  let targetCoveredByHistory = Boolean(ahead > 0 && behind > 0 && fromTree && toTree && fromTree === toTree);
+  if (!targetCoveredByHistory && ahead > 0 && behind > 0 && toTree) {
+    const ancestorTrees = await git("log", "-n", "64", "--format=%T", fromOid);
+    if (ancestorTrees && ancestorTrees.split("\n").includes(toTree)) {
+      targetCoveredByHistory = true;
+    }
+  }
   status.latestSha = latestSha;
   status.targetRef = targetRef;
   if (stableTag) status.latestVersion = stableTag.slice(1);
   else {
     try { status.latestVersion = JSON.parse(pkg)?.version || null; } catch {}
   }
-  status.commitsBehind = behind;
-  status.updateAvailable = behind > 0;
-  status.changelog = history ? history.split("\n").map(line => {
+  status.commitsBehind = targetCoveredByHistory ? 0 : behind;
+  status.updateAvailable = targetCoveredByHistory ? false : behind > 0;
+  status.changelog = targetCoveredByHistory ? [] : (history ? history.split("\n").map(line => {
     const [sha, date, subject] = line.split("\0");
     return { sha, date, subject };
-  }) : [];
-  status.blockReason = localBlock || (ahead && behind ? "Update requires a non-fast-forward merge" : null);
+  }) : []);
+  status.blockReason = localBlock || (!targetCoveredByHistory && ahead && behind ? "Update requires a non-fast-forward merge" : null);
   status.canAutoUpdate = !status.blockReason;
   return { status, fromOid, toOid, git };
 }

@@ -490,7 +490,6 @@ button {
   position: relative;
   line-height: 0;
   transform: translate3d(0, var(--eb-col-y, 0px), 0);
-  will-change: transform;
 }
 
 .eb-col-track .eb-img {

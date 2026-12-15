@@ -447,3 +447,62 @@ test("inbox sees disk edits without SSE clients and channel changes broadcast th
     controller.abort();
   }
 });
+
+test("updater treats squashed orphan release tags matching HEAD or an ancestor tree as already up to date", async t => {
+  const root = scratch(t);
+  const origin = path.join(root, "origin.git");
+  const local = path.join(root, "local");
+  const publisher = path.join(root, "publisher");
+  git(root, "init", "--bare", "-b", "main", origin);
+  git(root, "init", "-b", "main", local);
+  git(local, "remote", "add", "origin", origin);
+  fs.writeFileSync(path.join(local, "package.json"), JSON.stringify({ version: "0.1.0" }));
+  fs.writeFileSync(path.join(local, "app.txt"), "v1\n");
+  git(local, "add", ".");
+  git(local, "commit", "-m", "Private commit 1");
+  fs.writeFileSync(path.join(local, "app.txt"), "v2\n");
+  git(local, "add", ".");
+  git(local, "commit", "-m", "Private commit 2");
+
+  // Publish an orphan squashed v0.1.0 snapshot with the exact same tree as local HEAD
+  git(root, "init", "-b", "main", publisher);
+  git(publisher, "remote", "add", "origin", origin);
+  fs.writeFileSync(path.join(publisher, "package.json"), JSON.stringify({ version: "0.1.0" }));
+  fs.writeFileSync(path.join(publisher, "app.txt"), "v2\n");
+  git(publisher, "add", ".");
+  git(publisher, "commit", "-m", "Lestra Studio v0.1.0");
+  git(publisher, "tag", "v0.1.0");
+  git(publisher, "push", "origin", "main", "--tags");
+
+  const sameTree = await getUpdateStatus({ repoDir: local, fetchRemote: true, force: true });
+  assert.equal(sameTree.updateAvailable, false);
+  assert.equal(sameTree.commitsBehind, 0);
+  assert.equal(sameTree.blockReason, null);
+  assert.equal(sameTree.canAutoUpdate, true);
+  assert.deepEqual(sameTree.changelog, []);
+
+  // Even after a newer local commit on top of the published tree, v0.1.0 is not an update behind
+  fs.writeFileSync(path.join(local, "app.txt"), "v3-local\n");
+  git(local, "add", ".");
+  git(local, "commit", "-m", "Local improvement ahead of v0.1.0");
+  const aheadOfSquash = await getUpdateStatus({ repoDir: local, fetchRemote: true, force: true });
+  assert.equal(aheadOfSquash.updateAvailable, false);
+  assert.equal(aheadOfSquash.commitsBehind, 0);
+  assert.equal(aheadOfSquash.blockReason, null);
+  const applied = await applyStudioUpdate({ repoDir: local });
+  assert.equal(applied.updated, false);
+  assert.match(applied.message, /up to date/i);
+
+  // When a genuinely newer v0.2.0 release appears on the orphan line, report it as available + non-FF blocked
+  fs.writeFileSync(path.join(publisher, "package.json"), JSON.stringify({ version: "0.2.0" }));
+  fs.writeFileSync(path.join(publisher, "app.txt"), "v4-remote\n");
+  git(publisher, "add", ".");
+  git(publisher, "commit", "-m", "Lestra Studio v0.2.0");
+  git(publisher, "tag", "v0.2.0");
+  git(publisher, "push", "origin", "main", "--tags");
+  const newerRelease = await getUpdateStatus({ repoDir: local, fetchRemote: true, force: true });
+  assert.equal(newerRelease.updateAvailable, true);
+  assert.equal(newerRelease.latestVersion, "0.2.0");
+  assert.match(newerRelease.blockReason || "", /fast-forward/i);
+  assert.equal(newerRelease.canAutoUpdate, false);
+});

@@ -13,7 +13,7 @@ import { renderRecRailItem, renderToolRail } from "../../ui/tool-rail.mjs";
 import { groupActionBarHtml, resetGroupBundleState } from "./group.mjs";
 import {
   activeViewedVariant, allQueueItems, assetUrl, designModel, formatBundleDisplay, isInvalidCapture,
-  itemHasAlerts,
+  itemHasAlerts, itemVersionToken,
 } from "./model.mjs";
 import { designRecContext, renderInspectorFallback, syncInspectorFromModel } from "./stage.mjs";
 import {
@@ -84,9 +84,8 @@ export function renderDesign(proj) {
   const hasFilter = Boolean(filterBadge || ui.filter.surface !== "all");
   const stripSig = `${bundle.id}|${ui.bucketFilter.design}|${ui.filter.surface}|` + items.map((it) => {
     const thumbRel = it.isTechnicalPolish ? "" : (it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage || "");
-    const alertFlag = !it.isTechnicalPolish && itemHasAlerts(it, proj, bundle) ? 1 : 0;
-    const unreadFlag = !it.isTechnicalPolish && it.unread ? 1 : 0;
-    return `${it.id}:${bucketOf("design", it, { proj, bundle })}:${alertFlag}:${unreadFlag}:${thumbRel}`;
+    const ver = it.isTechnicalPolish ? "" : itemVersionToken(it);
+    return `${it.id}:${ver}:${thumbRel}`;
   }).join(",");
 
   const hasVrail = Boolean(item && !isTechCard && (m.hasPair || (item.variants?.length || 0) >= 2));
@@ -290,12 +289,12 @@ export function renderDesign(proj) {
         <div class="filmstrip-track" id="designStripTrack" data-strip-sig="${esc(stripSig)}">
           ${items.map((it, idx) => {
             const bkt = bucketOf("design", it, { proj, bundle });
-            const thumb = it.isTechnicalPolish ? "" : assetUrl(proj, bundle, it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage);
+            const thumbRel = it.isTechnicalPolish ? "" : (it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage || "");
+            const thumb = thumbRel ? assetUrl(proj, bundle, thumbRel, { v: itemVersionToken(it), thumb: 160 }) : "";
             const hasAlert = !it.isTechnicalPolish && itemHasAlerts(it, proj, bundle);
             const isUnread = !it.isTechnicalPolish && Boolean(it.unread);
-            const loadNow = stripOpen || stripPeek;
-            return `<button type="button" class="fs-tile design ${idx === ui.designIdx ? "on" : ""} ${bkt === "out" ? "out" : ""} ${bkt === "unchanged" ? "unchanged" : ""} ${isUnread ? "is-unread" : ""}" data-design-idx="${idx}" data-design-id="${esc(it.id)}" aria-label="${esc(`${it.id} ${it.title}${isUnread ? " (atualizado)" : ""}`)}">
-              ${thumb ? `<img ${loadNow ? `src="${esc(thumb)}"` : `data-src="${esc(thumb)}"`} alt="" loading="lazy" decoding="async">` : `<span class="fs-ph">${esc(it.isTechnicalPolish ? tr("tech") : it.id.slice(-3))}</span>`}
+            return `<button type="button" class="fs-tile design ${idx === ui.designIdx ? "on" : ""} ${bkt === "out" ? "out" : ""} ${bkt === "unchanged" ? "unchanged" : ""} ${isUnread ? "is-unread" : ""}" data-design-idx="${idx}" data-design-id="${esc(it.id)}" data-bkt="${esc(bkt)}" data-unread="${isUnread ? "1" : "0"}" data-alert="${hasAlert ? "1" : "0"}" aria-label="${esc(`${it.id} ${it.title}${isUnread ? " (atualizado)" : ""}`)}">
+              ${thumb ? `<img data-src="${esc(thumb)}" alt="" loading="lazy" decoding="async">` : `<span class="fs-ph">${esc(it.isTechnicalPolish ? tr("tech") : it.id.slice(-3))}</span>`}
               ${isUnread ? `<span class="fs-unread-dot" aria-hidden="true"></span>` : ""}
               ${hasAlert ? `<span class="fs-alert-dot" aria-hidden="true"></span>` : ""}
               <span class="fs-dot dot ${bkt}" aria-hidden="true"></span>

@@ -193,16 +193,40 @@ export function showFsHoverCard(anchorEl, html) {
   }
 }
 
+const stripImageObservers = new WeakMap();
+
 export function hydrateStripImages(mode) {
   const track = document.getElementById(STRIP_TRACK_IDS[mode]);
   if (!track) return;
-  track.querySelectorAll("img[data-src]").forEach((img) => {
+  const pending = [...track.querySelectorAll("img[data-src]")];
+  if (!pending.length) return;
+  const loadImg = (img) => {
     const src = img.dataset.src;
     if (src) {
       img.src = src;
       delete img.dataset.src;
     }
-  });
+  };
+  if (typeof IntersectionObserver === "undefined" || track.clientWidth === 0) {
+    pending.forEach(loadImg);
+    return;
+  }
+  let observer = stripImageObservers.get(track);
+  if (!observer) {
+    observer = new IntersectionObserver(
+      (entries, obs) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const img = entry.target;
+          obs.unobserve(img);
+          loadImg(img);
+        }
+      },
+      { root: track, rootMargin: "0px 240px 0px 240px", threshold: 0 }
+    );
+    stripImageObservers.set(track, observer);
+  }
+  pending.forEach((img) => observer.observe(img));
 }
 
 export function clearStripPeekTimer(mode) {

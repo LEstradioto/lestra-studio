@@ -169,7 +169,7 @@ try {
       const configPath = flags.config;
       if (!projectId || !configPath) {
         throw new Error(
-          'Usage: lestra-studio vrt test --project <id> --config <visual.config.json> [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "..."] [--json]'
+          'Usage: lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "..."] [--json]'
         );
       }
       const proj = loadProject(projectId);
@@ -178,6 +178,7 @@ try {
       const resolvedConfig = path.resolve(String(configPath));
       const result = await engine.runVisualSuite({
         configPath: resolvedConfig,
+        baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : null,
         productDir: proj.repoPath || path.dirname(resolvedConfig),
         baselinesDir: typeof flags.baselines === "string" ? flags.baselines : undefined,
         outDir: typeof flags.out === "string" ? path.resolve(flags.out) : undefined,
@@ -513,7 +514,7 @@ try {
   lestra-studio import-bundle --project <id> --dir <bundle-dir> [--kind <design|regression|arena>] [--id <bundleId>] [--thread <id>] [--callback <url>] [--note "<what changed>"]
   ${journeyUsage}
   ${videoDiffUsage}
-  lestra-studio vrt test --project <id> --config <visual.config.json> [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]
+  lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]
   lestra-studio vrt promote --project <id> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]
   lestra-studio vrt revert [--project <id>] --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]
   lestra-studio set-lifecycle --project <id> (--review <id> | --text <id>) --state <open|submitted|resolved>

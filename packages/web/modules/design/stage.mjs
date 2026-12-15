@@ -7,7 +7,7 @@ import { announce, currentProject, esc, runtime, ui } from "../../core/context.m
 import { drawContained } from "../../ui/strokes.mjs";
 import {
   PREV_ROUND_SLOT, activeAnchorId, activeViewedVariant, assetUrl, buildInspectorItemPayload, designModel,
-  prevRoundLabelFor,
+  itemVersionToken, prevRoundLabelFor,
 } from "./model.mjs";
 
 export function renderInspectorFallback() {
@@ -198,20 +198,35 @@ export function focusAnnotationPinOnStage(annId) {
 
 export function preloadNeighbors(proj, m) {
   const urls = [];
-  // Decode all variants of current item first so ↑/↓ switches in the same frame
-  if (m.item) {
-    const curSrcs = [m.item.beforeImage, m.item.previousRoundImage, m.item.afterImage, m.item.diffImage, ...(m.item.variants || []).map((v) => v.afterImage)];
-    curSrcs.filter(Boolean).forEach((rel) => urls.push(assetUrl(proj, m.bundle, rel)));
+  const pushUnique = (u) => {
+    if (u && !urls.includes(u)) urls.push(u);
+  };
+  const primaryRel = (it) => it?.variants?.[0]?.afterImage || it?.afterImage || it?.beforeImage || "";
+  // Active item's secondary layers first so Space/flip and ↑/↓ variants switch in the same frame
+  if (m.item && !m.item.isTechnicalPolish) {
+    const v = itemVersionToken(m.item);
+    const curPrimary = primaryRel(m.item);
+    const curSecondary = [m.item.beforeImage, m.item.previousRoundImage, m.item.diffImage, ...(m.item.variants || []).map((vr) => vr.afterImage)];
+    curSecondary.filter((rel) => rel && rel !== curPrimary).forEach((rel) => pushUnique(assetUrl(proj, m.bundle, rel, { v })));
   }
-  [m.items[ui.designIdx - 1], m.items[ui.designIdx + 1]].filter(Boolean).forEach((nb) => {
-    const srcs = [nb.beforeImage, nb.previousRoundImage, nb.afterImage, nb.diffImage, ...(nb.variants || []).map((v) => v.afterImage)];
-    srcs.filter(Boolean).forEach((rel) => urls.push(assetUrl(proj, m.bundle, rel)));
-  });
+  // Priority order for sequential review: +1 (next), +2 (next+1), then -1 (prev)
+  const neighbors = [m.items[ui.designIdx + 1], m.items[ui.designIdx + 2], m.items[ui.designIdx - 1]].filter((nb) => nb && !nb.isTechnicalPolish);
+  for (const nb of neighbors) {
+    const v = itemVersionToken(nb);
+    const mainRel = primaryRel(nb);
+    if (mainRel) pushUnique(assetUrl(proj, m.bundle, mainRel, { v }));
+  }
+  // Also warm +1's comparison anchor so stepping into a paired diff flips cleanly
+  const nextItem = m.items[ui.designIdx + 1];
+  if (nextItem && !nextItem.isTechnicalPolish) {
+    const v = itemVersionToken(nextItem);
+    [nextItem.beforeImage, nextItem.previousRoundImage, nextItem.diffImage].filter(Boolean).forEach((rel) => {
+      pushUnique(assetUrl(proj, m.bundle, rel, { v }));
+    });
+  }
   const insp = getInspector();
   if (insp && typeof insp.preloadUrls === "function") {
     insp.preloadUrls(urls);
-  } else {
-    urls.forEach((u) => { const im = new Image(); im.decoding = "async"; im.src = u; });
   }
 }
 
@@ -232,14 +247,7 @@ export function syncInspectorFromModel({ resetCamera = true } = {}) {
   const prevPayloadId = insp._item?.id || null;
   const payload = buildInspectorItemPayload(proj, m);
   const itemChanged = prevPayloadId !== payload.id;
-  insp.setItem(payload, { resetCamera });
-  tagInspectorPinMarkers(insp, payload.pins);
-  if (itemChanged) {
-    const st = insp.getState();
-    ui.bands = Boolean(st.bands);
-    ui.zoom = st.zoom || 1;
-  }
-  insp.setState({
+  const hostState = {
     lens: m.hasPair || ui.lens === "mosaic" ? ui.lens : "panic",
     show: m.effectiveShow,
     overlayMode: ui.overlayMode,
@@ -248,13 +256,20 @@ export function syncInspectorFromModel({ resetCamera = true } = {}) {
     cut: ui.cut,
     mosaicMode: ui.mosaicMode,
     columns: ui.columns,
-    bands: ui.bands,
+    ...(itemChanged ? {} : { bands: ui.bands }),
     pinMode: ui.pinMode,
     autoPanicMs: ui.autoPanicMs,
     anchorId: activeAnchorId(m.item, proj, m.bundle),
     candidateId: activeViewedVariant(m.item, proj, m.bundle),
     singleKeyShortcuts: ui.singleKeyShortcuts,
-  }, "host-sync");
+  };
+  insp.setItem(payload, { resetCamera, state: hostState });
+  tagInspectorPinMarkers(insp, payload.pins);
+  if (itemChanged) {
+    const st = insp.getState();
+    ui.bands = Boolean(st.bands);
+    ui.zoom = st.zoom || 1;
+  }
   preloadNeighbors(proj, m);
   document.dispatchEvent(new Event("studio-inspector-sync"));
 }

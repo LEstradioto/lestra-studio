@@ -60,7 +60,7 @@ export const withLayout = Base => class InspectorLayout extends Base {
         <div class="eb-viewport">
           <div class="eb-frame">
             <div class="eb-pair-stack">
-              <img class="eb-img eb-layer-cand" decoding="async" draggable="false" alt="${this._t("after")}">
+              <img class="eb-img eb-layer-cand" decoding="async" fetchpriority="high" draggable="false" alt="${this._t("after")}">
               <img class="eb-img eb-layer-ref" decoding="async" draggable="false" alt="${this._t("beforeLabel")}">
             </div>
             <div class="eb-band-stage" aria-hidden="true"></div>
@@ -231,11 +231,15 @@ export const withLayout = Base => class InspectorLayout extends Base {
     root.dataset.empty = pair.candUrl || pair.refUrl ? "false" : "true";
 
     // Persistent <img> src updates (only assign when URL actually changes to prevent re-decode flash)
-    if (pair.candUrl && imgCand.getAttribute("src") !== pair.candUrl) {
-      imgCand.setAttribute("src", pair.candUrl);
+    if (pair.candUrl) {
+      if (imgCand.getAttribute("src") !== pair.candUrl) imgCand.setAttribute("src", pair.candUrl);
+    } else if (imgCand.hasAttribute("src")) {
+      imgCand.removeAttribute("src");
     }
-    if (pair.refUrl && imgRef.getAttribute("src") !== pair.refUrl) {
-      imgRef.setAttribute("src", pair.refUrl);
+    if (pair.hasPair && pair.refUrl) {
+      if (imgRef.getAttribute("src") !== pair.refUrl) imgRef.setAttribute("src", pair.refUrl);
+    } else if (imgRef.hasAttribute("src")) {
+      imgRef.removeAttribute("src");
     }
 
     const title = this._item?.title || "";
@@ -414,7 +418,11 @@ export const withLayout = Base => class InspectorLayout extends Base {
     this._els.root.dataset.columns = active ? "on" : "off";
 
     if (!active) {
-      for (const slot of this._colSlots) slot.col.hidden = true;
+      for (const slot of this._colSlots) {
+        slot.col.hidden = true;
+        if (slot.imgCand.hasAttribute("src")) slot.imgCand.removeAttribute("src");
+        if (slot.imgRef.hasAttribute("src")) slot.imgRef.removeAttribute("src");
+      }
       return;
     }
 
@@ -423,6 +431,8 @@ export const withLayout = Base => class InspectorLayout extends Base {
       const seg = layout.segments[i];
       if (!seg) {
         slot.col.hidden = true;
+        if (slot.imgCand.hasAttribute("src")) slot.imgCand.removeAttribute("src");
+        if (slot.imgRef.hasAttribute("src")) slot.imgRef.removeAttribute("src");
         continue;
       }
       slot.col.hidden = false;
@@ -430,11 +440,15 @@ export const withLayout = Base => class InspectorLayout extends Base {
       slot.col.style.height = `${layout.displayHeight.toFixed(1)}px`;
       slot.track.style.setProperty("--eb-col-y", `${seg.gpuOffsetY.toFixed(2)}px`);
 
-      if (pair.candUrl && slot.imgCand.getAttribute("src") !== pair.candUrl) {
-        slot.imgCand.setAttribute("src", pair.candUrl);
+      if (pair.candUrl) {
+        if (slot.imgCand.getAttribute("src") !== pair.candUrl) slot.imgCand.setAttribute("src", pair.candUrl);
+      } else if (slot.imgCand.hasAttribute("src")) {
+        slot.imgCand.removeAttribute("src");
       }
-      if (pair.refUrl && slot.imgRef.getAttribute("src") !== pair.refUrl) {
-        slot.imgRef.setAttribute("src", pair.refUrl);
+      if (pair.hasPair && pair.refUrl) {
+        if (slot.imgRef.getAttribute("src") !== pair.refUrl) slot.imgRef.setAttribute("src", pair.refUrl);
+      } else if (slot.imgRef.hasAttribute("src")) {
+        slot.imgRef.removeAttribute("src");
       }
       if (pair.diffUrl) {
         slot.layerDiff.style.maskImage = `url("${pair.diffUrl}")`;

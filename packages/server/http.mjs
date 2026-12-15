@@ -104,10 +104,26 @@ export function sendJson(res, status, obj) {
   res.end(buf);
 }
 
-export function streamFileWithRanges(req, res, filePath, { allRanges = false, mime } = {}) {
+function buildWeakEtag(stat) {
+  return `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false;
+  const raw = String(header).trim();
+  if (raw === "*") return true;
+  const norm = (tag) => tag.trim().replace(/^W\//i, "");
+  const target = norm(etag);
+  return raw.split(",").some((part) => norm(part) === target);
+}
+
+export function streamFileWithRanges(req, res, filePath, { allRanges = false, mime, immutable = false } = {}) {
   const stat = fs.statSync(filePath);
   const ext = path.extname(filePath).toLowerCase();
   const contentType = mime || MIME[ext] || "application/octet-stream";
+  const etag = buildWeakEtag(stat);
+  const lastModified = stat.mtime.toUTCString();
+  const cacheControl = immutable ? "private, max-age=31536000, immutable" : "private, no-cache";
   const range = req.headers.range;
   function stream(options) {
     const input = fs.createReadStream(filePath, options);
@@ -127,7 +143,9 @@ export function streamFileWithRanges(req, res, filePath, { allRanges = false, mi
           "Accept-Ranges": "bytes",
           "Content-Length": String(end - start + 1),
           "Content-Type": contentType,
-          "Cache-Control": "no-cache",
+          "ETag": etag,
+          "Last-Modified": lastModified,
+          "Cache-Control": cacheControl,
         });
         if (req.method === "HEAD") return res.end();
         stream({ start, end });
@@ -139,11 +157,21 @@ export function streamFileWithRanges(req, res, filePath, { allRanges = false, mi
       return res.end();
     }
   }
+  if (!range && etagMatches(req.headers["if-none-match"], etag)) {
+    res.writeHead(304, {
+      "ETag": etag,
+      "Last-Modified": lastModified,
+      "Cache-Control": cacheControl,
+    });
+    return res.end();
+  }
   res.writeHead(200, {
     "Content-Type": contentType,
     "Content-Length": String(stat.size),
     "Accept-Ranges": "bytes",
-    "Cache-Control": "no-cache",
+    "ETag": etag,
+    "Last-Modified": lastModified,
+    "Cache-Control": cacheControl,
   });
   if (req.method === "HEAD") return res.end();
   stream();

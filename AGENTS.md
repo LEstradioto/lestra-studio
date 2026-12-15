@@ -39,7 +39,7 @@ For global multi-project recordings (`routedFromProject`), acknowledge each touc
 
 When `packages/visual-engine` is present, Studio dynamically loads it through the CLI without adding a hard Playwright dependency to Studio itself (Playwright or `playwright-core` is resolved at runtime from `LESTRA_PLAYWRIGHT_PATH`, the product repository, or Studio's development installation):
 
-- Run deterministic captures and import a regression bundle: `node bin/studio.mjs vrt test --project <project> --config <visual.config.json> [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]`.
+- Run deterministic captures and import a regression bundle: `node bin/studio.mjs vrt test --project <project> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]`.
 - Promote only hash-bound, reviewer-approved baselines (never cross-browser runs): `node bin/studio.mjs vrt promote --project <project> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]`.
 - Roll back a baseline promotion snapshot: `node bin/studio.mjs vrt revert --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]`.
 

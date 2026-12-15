@@ -28,7 +28,7 @@ import {
 } from "./hud.mjs";
 import {
   PREV_ROUND_SLOT, activeAnchorId, activeViewedVariant, assetUrl, designModel, filteredItems,
-  prevRoundLabelFor,
+  itemVersionToken, prevRoundLabelFor,
 } from "./model.mjs";
 import { gotoItem, selectBundle, selectLocalVariant } from "./navigation.mjs";
 import {
@@ -111,6 +111,7 @@ export function bindDesign(proj) {
     ui.designIdx = 0;
     renderAll();
   });
+  let hoverPrefetchTimer = null;
   bindFilmstripInteractions("design", {
     drawerId: "designStripDrawer",
     trackId: "designStripTrack",
@@ -121,7 +122,17 @@ export function bindDesign(proj) {
       const it = m.items[idx];
       if (!it) return "";
       const bkt = bucketOf("design", it, { proj, bundle });
-      const thumb = it.isTechnicalPolish ? "" : assetUrl(proj, bundle, it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage);
+      const rel = it.isTechnicalPolish ? "" : (it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage || "");
+      const ver = it.isTechnicalPolish ? "" : itemVersionToken(it);
+      const thumb = rel ? assetUrl(proj, bundle, rel, { v: ver, thumb: 320 }) : "";
+      if (rel) {
+        clearTimeout(hoverPrefetchTimer);
+        hoverPrefetchTimer = setTimeout(() => {
+          if (!document.getElementById("fsHoverCard")?.classList.contains("show")) return;
+          const fullUrl = assetUrl(proj, bundle, rel, { v: ver });
+          if (fullUrl) getInspector()?.preloadUrls?.([fullUrl], { immediate: true });
+        }, 90);
+      }
       const varCount = (it.variants || []).length;
       const stLbl = STATUS_LABEL[it.decision || "pending"] || it.decision || tr("pending");
       return `${thumb ? `<div class="fhc-img"><img src="${esc(thumb)}" alt=""></div>` : ""}

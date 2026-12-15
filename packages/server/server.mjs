@@ -12,15 +12,17 @@ import { getRecordingMeta, refreshRecordingMediaPreferences, resolveRecordingFil
 import { applyStudioUpdate, getUpdateStatus, setUpdateChannel } from "../core/updater.mjs";
 import { normalizeConfig } from "../core/config.mjs";
 import { guardApiRequest, sendJson, readBody, readJsonBody, serveUiAsset, streamFileWithRanges, NO_CACHE } from "./http.mjs";
+import { createThumbnailer, isRasterImagePath } from "./thumbnails.mjs";
 import { createState } from "./state.mjs";
 import { transcribeAudioBuffer as transcribe } from "./stt.mjs";
 import { projectRoute } from "./routes.mjs";
 
 const exec = promisify(execFile);
 
-export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadStudioConfig(), renderDraft = null, reframeProvider = null, updater = {}, settingsPath = updater.statePath, ffmpegPath = "ffmpeg" } = {}) {
+export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadStudioConfig(), renderDraft = null, reframeProvider = null, updater = {}, settingsPath = updater.statePath, ffmpegPath = "ffmpeg", thumbCacheDir } = {}) {
   config = normalizeConfig(config);
   const basePrefix = String(config.basePath || "").replace(/\/+$/, "");
+  const thumbnailer = createThumbnailer({ ffmpegPath, ...(thumbCacheDir ? { cacheDir: thumbCacheDir } : {}) });
 
   function stripBase(pathname) {
     return basePrefix && pathname.startsWith(basePrefix + "/") ? pathname.slice(basePrefix.length) : pathname;
@@ -193,11 +195,23 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
           if (/\.html?$/i.test(file)) {
             res.setHeader("Content-Security-Policy", "default-src 'self' 'unsafe-inline' data: blob:; connect-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'self'; sandbox allow-scripts allow-forms");
             res.setHeader("X-Content-Type-Options", "nosniff");
-          } else if (/\.svg$/i.test(file)) {
+            return streamFileWithRanges(req, res, file);
+          }
+          if (/\.svg$/i.test(file)) {
             res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
             res.setHeader("X-Content-Type-Options", "nosniff");
+            return streamFileWithRanges(req, res, file);
           }
-          return streamFileWithRanges(req, res, file);
+          const versionParam = url.searchParams.get("v");
+          const hasVersionToken = Boolean(versionParam && /^[a-zA-Z0-9._-]{4,80}$/.test(versionParam));
+          const thumbParam = url.searchParams.get("thumb");
+          if (thumbParam && isRasterImagePath(file)) {
+            const thumb = await thumbnailer.getThumbnail(file, thumbParam);
+            if (thumb) {
+              return streamFileWithRanges(req, res, thumb.filePath, { mime: thumb.mime, immutable: hasVersionToken });
+            }
+          }
+          return streamFileWithRanges(req, res, file, { immutable: hasVersionToken && isRasterImagePath(file) });
         }
       }
 

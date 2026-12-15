@@ -406,9 +406,21 @@ export function filteredItems(bundle, proj = currentProject()) {
   return filtered;
 }
 
-export function assetUrl(proj, bundle, rel) {
+export function itemVersionToken(item) {
+  const raw = item?.pairHash;
+  if (typeof raw !== "string") return "";
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9._-]/g, "");
+  return cleaned.length >= 4 ? cleaned.slice(0, 16) : "";
+}
+
+export function assetUrl(proj, bundle, rel, { v = "", thumb = 0 } = {}) {
   if (!rel) return "";
-  return apiUrl(`/media/${encodeURIComponent(proj.id)}/bundles/${encodeURIComponent(bundle.id)}/${rel.split("/").map(encodeURIComponent).join("/")}`);
+  const base = apiUrl(`/media/${encodeURIComponent(proj.id)}/bundles/${encodeURIComponent(bundle.id)}/${rel.split("/").map(encodeURIComponent).join("/")}`);
+  const params = new URLSearchParams();
+  if (v) params.set("v", v);
+  if (thumb && Number.isFinite(Number(thumb)) && Number(thumb) > 0) params.set("thumb", String(Math.round(Number(thumb))));
+  const qs = params.toString();
+  return qs ? `${base}?${qs}` : base;
 }
 
 export function resolvePreviewUrl(proj, bundle, rawHtml, rawUrl) {
@@ -426,13 +438,14 @@ export function resolvePreviewUrl(proj, bundle, rawHtml, rawUrl) {
 export function itemImages(proj, bundle, item) {
   const viewed = activeViewedVariant(item, proj, bundle);
   const variant = item?.variants?.find((v) => v.id === viewed) || item?.variants?.[0] || null;
-  const before = assetUrl(proj, bundle, item?.beforeImage);
-  const previousRoundImage = assetUrl(proj, bundle, item?.previousRoundImage);
+  const v = itemVersionToken(item);
+  const before = assetUrl(proj, bundle, item?.beforeImage, { v });
+  const previousRoundImage = assetUrl(proj, bundle, item?.previousRoundImage, { v });
   const previousRoundLabel = prevRoundLabelFor(item);
   const anchorId = activeAnchorId(item, proj, bundle);
   const activeRef = anchorId === PREV_ROUND_SLOT && previousRoundImage ? previousRoundImage : before;
-  const after = assetUrl(proj, bundle, variant?.afterImage || item?.afterImage);
-  const diff = assetUrl(proj, bundle, variant?.diffImage || item?.diffImage);
+  const after = assetUrl(proj, bundle, variant?.afterImage || item?.afterImage, { v });
+  const diff = assetUrl(proj, bundle, variant?.diffImage || item?.diffImage, { v });
   const previewUrl = resolvePreviewUrl(
     proj,
     bundle,
@@ -481,15 +494,16 @@ export function buildInspectorItemPayload(proj, m) {
   const blind = Boolean(arena?.blind);
   const scopeKey = itemScopeKey(proj, bundle, item);
   const hideEliminated = Boolean(arena && arena.eliminated.size > 0 && arenaHideElimByKey.get(scopeKey));
+  const ver = itemVersionToken(item);
   return {
     id: scopeKey,
     itemId: item.id,
     title: item.title,
-    beforeUrl: assetUrl(proj, bundle, item.beforeImage),
-    previousRoundUrl: assetUrl(proj, bundle, item.previousRoundImage),
+    beforeUrl: assetUrl(proj, bundle, item.beforeImage, { v: ver }),
+    previousRoundUrl: assetUrl(proj, bundle, item.previousRoundImage, { v: ver }),
     previousRoundLabel: prevRoundLabelFor(item),
-    afterUrl: assetUrl(proj, bundle, item.afterImage || item.variants?.[0]?.afterImage),
-    diffUrl: assetUrl(proj, bundle, item.diffImage),
+    afterUrl: assetUrl(proj, bundle, item.afterImage || item.variants?.[0]?.afterImage, { v: ver }),
+    diffUrl: assetUrl(proj, bundle, item.diffImage, { v: ver }),
     variants: (item.variants || []).map((v, idx) => ({
       id: v.id,
       label: blind ? tr("proposal", { value: idx + 1 }) : (v.label || v.id),
@@ -498,8 +512,8 @@ export function buildInspectorItemPayload(proj, m) {
         favorite: arena.favorite === v.id,
         eliminated: arena.eliminated.has(v.id),
       } : {}),
-      url: assetUrl(proj, bundle, v.afterImage),
-      diffUrl: assetUrl(proj, bundle, v.diffImage),
+      url: assetUrl(proj, bundle, v.afterImage, { v: ver }),
+      diffUrl: assetUrl(proj, bundle, v.diffImage, { v: ver }),
       bands: v.bands || null,
       eval: v.eval || null,
     })),

@@ -18,7 +18,7 @@ import {
 } from "./capture.mjs";
 
 const PRODUCER_NAME = "visual-engine";
-const PRODUCER_VERSION = "0.1.0";
+const PRODUCER_VERSION = "0.1.1";
 
 async function loadCompareDeps(deps) {
   if (deps?.compareVisualPair && deps?.verifyChromeGroups) {
@@ -250,6 +250,7 @@ function buildCrossBrowserPairs(entries) {
 export async function runVisualSuite({
   config,
   configPath,
+  baseUrl = null,
   productDir,
   baselinesDir,
   outDir,
@@ -273,7 +274,7 @@ export async function runVisualSuite({
   }
 
   const baseDir = productDir || (configPath ? path.dirname(path.resolve(configPath)) : process.cwd());
-  const loadedConfig = loadVisualConfig(configSource, baseDir);
+  const loadedConfig = loadVisualConfig(configSource, baseDir, baseUrl ? { baseUrl } : undefined);
   const targetEntries = applyScenarioFilter(loadedConfig.entries, scenarioFilter);
   if (!targetEntries.length) {
     throw new Error("No visual scenarios matched the provided filter");
