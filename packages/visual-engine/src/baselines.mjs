@@ -4,6 +4,7 @@ import path from "node:path";
 import { SNAPSHOT_SUFFIXES, snapshotPaths, loadBundle, localAsset, resolveBundleAssetPath } from "../../core/bundles.mjs";
 import { PROJECTS_DIR, assertSafeSegment, resolveInside, slugify, writeJsonAtomic } from "../../core/storage.mjs";
 import { decodePng } from "./png.mjs";
+import { loadVisualConfig } from "./capture.mjs";
 
 const journal = ".visual-engine-rollback";
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -195,4 +196,99 @@ export function revertBaselines({ baselinesDir, rollbackId, dryRun = false }) {
     }
   }
   return { ok: true, dryRun, rollbackId, restored, removed };
+}
+
+function normalizedStem(value) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isValidPngFile(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const header = Buffer.alloc(8);
+    return fs.readSync(fd, header, 0, 8, 0) === 8 && header.equals(PNG_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+export function importLegacyBaselines({
+  fromDir, configPath, baselinesDir, cwd = process.cwd(), dryRun = false, overwrite = false,
+}) {
+  const sourceDir = path.resolve(cwd, fromDir), destDir = path.resolve(cwd, baselinesDir);
+  const { entries } = loadVisualConfig(configPath, cwd, { baseUrl: "http://localhost" });
+  const names = new Set(fs.readdirSync(sourceDir, { withFileTypes: true }).filter(f => f.isFile()).map(f => f.name));
+  const index = new Map();
+  for (const name of names) {
+    if (!/\.png$/i.test(name)) continue;
+    const key = normalizedStem(name.slice(0, -4));
+    // Avoid guessing when multiple files collapse to the same slug.
+    index.set(key, index.has(key) ? null : name);
+  }
+
+  // Resolve candidates first so two scenarios never silently alias the same legacy PNG.
+  const planned = [];
+  const sourceClaims = new Map();
+  for (const entry of entries) {
+    const { id, scenarioId, path: route, browser, viewport } = entry;
+    const suffix = "_" + browser + "_" + viewport.name;
+    const legacy = route && "Route_" + route.replaceAll("/", "-") + suffix;
+    const exact = [id, legacy].filter(Boolean).map(stem => stem + ".png").find(name => names.has(name));
+    const candidates = [id, legacy, scenarioId + suffix, route && route + suffix].filter(Boolean);
+    const name = exact || candidates.map(stem => index.get(normalizedStem(stem))).find(Boolean) || null;
+    if (name) {
+      if (!sourceClaims.has(name)) sourceClaims.set(name, []);
+      sourceClaims.get(name).push(id);
+    }
+    planned.push({ id, name });
+  }
+
+  const matched = [], unmatched = [], ambiguous = [];
+  let skippedCount = 0;
+  for (const { id, name } of planned) {
+    if (!name) {
+      unmatched.push(id);
+      continue;
+    }
+    if (sourceClaims.get(name).length > 1) {
+      ambiguous.push({ id, source: name, conflictsWith: sourceClaims.get(name).filter(other => other !== id) });
+      unmatched.push(id);
+      continue;
+    }
+    const sourcePng = safePath(sourceDir, name);
+    if (!stat(sourcePng)?.isFile() || !isValidPngFile(sourcePng)) {
+      unmatched.push(id);
+      continue;
+    }
+    const target = targetPath(destDir, id + ".png");
+    const skipped = !overwrite && Boolean(stat(target));
+    matched.push({ id, source: name, target: id + ".png", skipped });
+    if (skipped) {
+      skippedCount++;
+      continue;
+    }
+    for (const ext of [".aria.json", ".dom.json", ".aria.txt", ".png"]) {
+      const file = ext === ".png" ? name : name.slice(0, -4) + ext;
+      const destination = targetPath(destDir, id + ext);
+      if (!names.has(file)) {
+        // When overwriting a baseline PNG, remove stale sidecars if the replacement has none.
+        if (overwrite && !dryRun && ext !== ".png" && stat(destination)?.isFile()) {
+          fs.rmSync(destination, { force: true });
+        }
+        continue;
+      }
+      const source = safePath(sourceDir, file);
+      if (!stat(source)?.isFile() || (!overwrite && stat(destination))) continue;
+      if (!dryRun) atomicCopy(source, destination, undefined, overwrite ? undefined : null);
+    }
+  }
+  return {
+    ok: true, dryRun, totalScenarios: entries.length, matchedCount: matched.length,
+    skippedCount, unmatchedCount: unmatched.length, matched, unmatched, ambiguous,
+  };
 }

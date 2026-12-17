@@ -1,8 +1,9 @@
 import { applyArenaDefaultLens, itemArenaState, itemScopeKey } from "./arena-state.mjs";
-import { bucketOf } from "../../core/buckets.mjs";
+import { bucketOf, isRegression } from "../../core/buckets.mjs";
 import { getLang, t as tr } from "../../core/i18n.mjs";
 // Design mode entry: loads the inspector bundle, renders the view and registers the recorder context.
 import { apiUrl, esc, runtime, ui } from "../../core/context.mjs";
+import { getUpdatesQueueSnapshot } from "../../core/updates-queue.mjs";
 import { decisionFrameMeta, decisionTabHtml } from "../../ui/decision-frame.mjs";
 import {
   bucketFilterShortLabel, countBuckets, isStripOpenOrPinned, statusRulerHtml, stripDotsHtml,
@@ -11,7 +12,9 @@ import { ic } from "../../ui/icons.mjs";
 import { registerRecContextProvider } from "../../ui/recorder/context.mjs";
 import { unreadHudPillHtml } from "../../ui/review-cards.mjs";
 import { renderRecRailItem, renderToolRail } from "../../ui/tool-rail.mjs";
+import { batchBarHtml } from "./batch.mjs";
 import { groupActionBarHtml, resetGroupBundleState } from "./group.mjs";
+import { nerdMetricsBarHtml, nerdMetricsButtonHtml } from "./metrics.mjs";
 import {
   activeViewedVariant, allQueueItems, assetUrl, designModel, formatBundleDisplay, isInvalidCapture,
   itemHasAlerts, itemVersionToken,
@@ -21,6 +24,9 @@ import {
   decisionPillHtml, drawerHtml, evalSignalHtml, hudAbZoneHtml, lensParamStripHtml, modifierWordsHtml,
   progressBarHtml, reviewSwitcherPopover, stackIndicatorHtml, variantRailHtml,
 } from "./templates.mjs";
+
+// The keyboard needs only the resolver, so it must not wait for the whole inspector on startup.
+import(apiUrl("/inspector/shortcuts.mjs")).then((mod) => { runtime.eyeballMod ??= mod; }, () => {});
 
 // Load <eyeball-inspector> ESM bundle respecting BASE
 export const inspectorReady = import(apiUrl("/inspector/index.mjs"))
@@ -68,7 +74,7 @@ export function renderDesign(proj) {
   const stageDecStatus = isTechCard ? (bundle.technicalPolishApproved ? "approved" : "pending") : dec;
   const decMeta = item ? decisionFrameMeta(stageDecStatus) : null;
   const invalidCap = Boolean(item && !isTechCard && isInvalidCapture(item));
-  const isAllUnchangedRegression = ui.bucketFilter.design === "active" && bCounts.active === 0 && bCounts.unchanged > 0 && (bundle.kind === "regression" || bCounts.unchanged === bCounts.total);
+  const isAllUnchangedRegression = ui.bucketFilter.design === "active" && bCounts.active === 0 && bCounts.error === 0 && bCounts.unchanged > 0 && (bundle.kind === "regression" || bCounts.unchanged === bCounts.total);
   const showInteractive = Boolean(item && !isTechCard && m.hasPreview && (!m.hasImage || ui.interactive));
   if (!showInteractive && ui.interactiveFullscreen) {
     ui.interactiveFullscreen = false;
@@ -83,7 +89,7 @@ export function renderDesign(proj) {
   const stripOpen = isStripOpenOrPinned("design");
   const stripPeek = Boolean(ui.stripPeek.design && !stripOpen);
   const stripPinned = Boolean(ui.stripPinned.design);
-  const filterBadge = bucketFilterShortLabel(ui.bucketFilter.design);
+  const filterBadge = bucketFilterShortLabel(ui.bucketFilter.design, { regression: isRegression(bundle) });
   const hasFilter = Boolean(filterBadge || ui.filter.surface !== "all");
   const stripSig = `${bundle.id}|${ui.bucketFilter.design}|${ui.filter.surface}|` + items.map((it) => {
     const thumbRel = it.isTechnicalPolish ? "" : (it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage || "");
@@ -189,7 +195,7 @@ export function renderDesign(proj) {
       })
     : "";
 
-  return `<section class="dz ${hasRail ? "has-rail" : ""} ${hasVrail ? "has-vrail" : ""} ${ui.drawerOpen && item && !isTechCard ? "drawer-open" : ""} ${stripOpen ? "strip-open" : ""} ${stripPeek ? "strip-peek" : ""} ${stripPinned ? "strip-pinned" : ""}" id="dz">
+  return `<section class="dz ${hasRail ? "has-rail" : ""} ${hasVrail ? "has-vrail" : ""} ${ui.drawerOpen && item && !isTechCard ? "drawer-open" : ""} ${stripOpen ? "strip-open" : ""} ${stripPeek ? "strip-peek" : ""} ${stripPinned ? "strip-pinned" : ""} ${ui.nerdMetrics && item && !isTechCard ? "has-nerd" : ""}" id="dz">
     ${progressBarHtml(bCounts)}
     ${item
       ? (isTechCard
@@ -257,10 +263,11 @@ export function renderDesign(proj) {
             </div>
           </div>`
         : `<div class="empty">
-            <h3>${ui.bucketFilter.design === "active" && bCounts.out > 0 ? tr("activeQueueComplete") : tr("noItemsMatchThisFilter")}</h3>
+            <h3>${ui.bucketFilter.design === "active" && (bCounts.out > 0 || bCounts.error > 0) ? tr("activeQueueComplete") : tr("noItemsMatchThisFilter")}</h3>
             <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center">
               ${bCounts.unchanged > 0 && ui.bucketFilter.design === "active" ? `<button class="btn" id="btnShowUnchangedDesign" type="button">${tr("viewUnchanged", { value: bCounts.unchanged })}</button>` : ""}
               ${bCounts.out > 0 && ui.bucketFilter.design === "active" ? `<button class="btn" id="btnShowOutDesign" type="button">${tr("viewExcluded", { value: bCounts.out })}</button>` : ""}
+              ${bCounts.error > 0 && ui.bucketFilter.design === "active" ? `<button class="btn" id="btnShowErrorsDesign" type="button">${tr("viewErrors", { value: bCounts.error })}</button>` : ""}
               <button class="btn" id="btnClearFilters" type="button">${tr("showActiveQueue", { value: bCounts.active })}</button>
               <button class="btn" id="btnOpenHistoryDesign" type="button">${tr("viewHistoryArchives", { icon: ic("history") })}</button>
             </div>
@@ -280,13 +287,14 @@ export function renderDesign(proj) {
       </div>
       ${item && !isTechCard ? `${evalSignalHtml(m, showInteractive)}${!showInteractive ? modifierWordsHtml(m) : ""}` : ""}
     </div>
-    <div class="hud tr" id="hudTR"></div>
+    ${item ? nerdMetricsBarHtml(item) : ""}
+    <div class="hud tr" id="hudTR">${item && !isTechCard ? nerdMetricsButtonHtml() : ""}</div>
     ${designRailHtml}
     ${reviewSwitcherPopover(m, proj)}
     <div class="dock-stack ${items.length > 1 ? "has-dots" : ""}">
       <div class="filmstrip-drawer" id="designStripDrawer" role="region" aria-label="${tr("reviewFilmstrip")}">
         <div class="filmstrip-head">
-          ${statusRulerHtml(bCounts, ui.bucketFilter.design, { mode: "design", showAlerts: true })}
+          ${statusRulerHtml(bCounts, ui.bucketFilter.design, { mode: "design", showAlerts: true, regression: isRegression(bundle) })}
           <span style="flex:1"></span>
           <button type="button" id="btnPinDesignStrip" class="filmstrip-pin ${stripPinned ? "on" : ""}" aria-pressed="${stripPinned}" title="${tr("pinFilmstrip")}">${ic("pin")} ${stripPinned ? tr("pinned") : tr("pin")}</button>
           <button type="button" id="btnCloseDesignStrip" class="icon-btn" style="width:22px;height:22px" aria-label="${tr("closeFilmstrip")}" ${stripPinned ? "hidden" : ""}>${ic("x")}</button>
@@ -298,7 +306,7 @@ export function renderDesign(proj) {
             const thumb = thumbRel ? assetUrl(proj, bundle, thumbRel, { v: itemVersionToken(it), thumb: 160 }) : "";
             const hasAlert = !it.isTechnicalPolish && itemHasAlerts(it, proj, bundle);
             const isUnread = !it.isTechnicalPolish && Boolean(it.unread);
-            return `<button type="button" class="fs-tile design ${idx === ui.designIdx ? "on" : ""} ${bkt === "out" ? "out" : ""} ${bkt === "unchanged" ? "unchanged" : ""} ${isUnread ? "is-unread" : ""}" data-design-idx="${idx}" data-design-id="${esc(it.id)}" data-bkt="${esc(bkt)}" data-unread="${isUnread ? "1" : "0"}" data-alert="${hasAlert ? "1" : "0"}" aria-label="${esc(`${it.id} ${it.title}${isUnread ? " (atualizado)" : ""}`)}">
+            return `<button type="button" class="fs-tile design ${idx === ui.designIdx ? "on" : ""} ${bkt === "out" ? "out" : ""} ${bkt === "unchanged" ? "unchanged" : ""} ${isUnread ? "is-unread" : ""}" data-design-idx="${idx}" data-design-id="${esc(it.id)}" data-bkt="${esc(bkt)}" data-unread="${isUnread ? "1" : "0"}" data-alert="${hasAlert ? "1" : "0"}" aria-label="${esc(`${it.id} ${it.title}${isUnread ? ` (${tr("updatedLower")})` : ""}`)}">
               ${thumb ? `<img data-src="${esc(thumb)}" alt="" loading="lazy" decoding="async">` : `<span class="fs-ph">${esc(it.isTechnicalPolish ? tr("tech") : it.id.slice(-3))}</span>`}
               ${isUnread ? `<span class="fs-unread-dot" aria-hidden="true"></span>` : ""}
               ${hasAlert ? `<span class="fs-alert-dot" aria-hidden="true"></span>` : ""}
@@ -308,13 +316,23 @@ export function renderDesign(proj) {
         </div>
       </div>
       ${item ? variantRailHtml(m) : ""}
-      ${item ? groupActionBarHtml(m, proj) : ""}
+      ${item ? groupActionBarHtml(m, proj) || batchBarHtml(m, proj) : ""}
       <nav class="dock" id="designDock" role="toolbar" aria-label="${tr("itemActions")}">
-        <button class="dk icon" type="button" data-nav="-1" data-tip="${tr("previousItemShort")}" data-kbd="←" aria-label="${tr("previousItem")}" aria-keyshortcuts="ArrowLeft" ${!item || ui.designIdx === 0 ? "disabled" : ""}>${ic("left")}</button>
-        <button class="count-btn ${stripOpen ? "on" : ""} ${hasFilter ? "has-filter" : ""}" type="button" id="btnDesignCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${item ? bucketOf("design", item, { proj, bundle }) : "todo"}" aria-hidden="true"></span><span>${items.length ? `${ui.designIdx + 1}/${items.length}` : `0/${total}`}</span>${hasFilter ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
+        ${(() => {
+          const uq = getUpdatesQueueSnapshot();
+          const prevDisabled = uq ? uq.index <= 0 : (!item || ui.designIdx === 0);
+          const nextDisabled = uq ? (uq.index >= uq.total - 1 && uq.unreadRemaining === 0) : (!item || ui.designIdx >= items.length - 1);
+          const navPrevTip = uq ? tr("previousUpdate") : tr("previousItemShort");
+          const navNextTip = uq ? tr("nextUpdate") : tr("nextItemShort");
+          const counterText = uq ? `${uq.index + 1}/${uq.total}` : (items.length ? `${ui.designIdx + 1}/${items.length}` : `0/${total}`);
+          const dotCls = uq ? "unread" : (item ? bucketOf("design", item, { proj, bundle }) : "todo");
+          return `
+        <button class="dk icon" type="button" data-nav="-1" data-tip="${navPrevTip}" data-kbd="←" aria-label="${navPrevTip}" aria-keyshortcuts="ArrowLeft" ${prevDisabled ? "disabled" : ""}>${ic("left")}</button>
+        <button class="count-btn ${stripOpen ? "on" : ""} ${hasFilter ? "has-filter" : ""}" type="button" id="btnDesignCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${dotCls}" aria-hidden="true"></span><span>${counterText}</span>${hasFilter ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
         ${filterBadge ? `<button type="button" id="chipActiveDesignFilter" class="filter-chip" title="${tr("clearFilter")}">${esc(filterBadge)} <span aria-hidden="true">×</span></button>` : ""}
         ${ui.filter.surface !== "all" ? `<button type="button" id="chipActiveSurface" class="filter-chip" title="${tr("clearAreaFilter")}">${esc(ui.filter.surface)} <span aria-hidden="true">×</span></button>` : ""}
-        <button class="dk icon" type="button" data-nav="1" data-tip="${tr("nextItemShort")}" data-kbd="→" aria-label="${tr("nextItem")}" aria-keyshortcuts="ArrowRight" ${!item || ui.designIdx >= items.length - 1 ? "disabled" : ""}>${ic("right")}</button>
+        <button class="dk icon" type="button" data-nav="1" data-tip="${navNextTip}" data-kbd="→" aria-label="${navNextTip}" aria-keyshortcuts="ArrowRight" ${nextDisabled ? "disabled" : ""}>${ic("right")}</button>`;
+        })()}
         ${item ? `
         <span class="dk-sep"></span>
         <button class="dk ok ${dec === "approved" ? "on" : ""}" type="button" data-dec="approved" aria-pressed="${dec === "approved"}" aria-keyshortcuts="a" ${invalidCap ? `data-invalid-capture="1" aria-disabled="true" title="${tr("invalidCaptureBeforeApproval")}" data-tip="${tr("invalidCapture")}"` : `data-tip="${isTechCard ? tr("approveTechnicalPolish") : tr("approveAndAdvance")}"`} data-kbd="A">${ic("check")}<span class="t">${tr("approve")}</span><kbd>A</kbd></button>

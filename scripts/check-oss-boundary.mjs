@@ -25,7 +25,7 @@ export const DEFAULT_OSS_SCAN_DIRS = [
 
 const DEFAULT_SCAN_PATHS = [
   ...DEFAULT_OSS_SCAN_DIRS, "package.json", "package-lock.json",
-  "README.md", "ARCHITECTURE.md", "SECURITY.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", ".gitignore",
+  "README.md", "CHANGELOG.md", "ARCHITECTURE.md", "SECURITY.md", "CONTRIBUTING.md", "AGENTS.md", "LICENSE", ".gitignore",
 ];
 
 const RULES = [

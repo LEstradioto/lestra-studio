@@ -17,6 +17,7 @@ Run CLI commands from a Studio checkout using `node bin/studio.mjs <command>`, v
 | --- | --- |
 | `node bin/studio.mjs import-bundle --project <id> --dir <bundle-dir> [--kind design\|regression\|arena] [--id <bundleId>] [--note "<what changed>"] [--thread <id>] [--callback <url>]` | Import a portable review bundle (`review-bundle.json`, `antes/`, `depois/`, variants, or HTML previews) and print its deep-link. |
 | `node bin/studio.mjs vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--scenario <id>] [--playwright-path <path>] [--note "<what changed>"] [--json]` | Capture deterministic Playwright screenshots, run bidirectional `band-align` + ARIA/DOM checks, and import a regression bundle. |
+| `node bin/studio.mjs vrt import-baselines --from <dir> --config <file> --baselines <dir> [--dry-run] [--overwrite] [--json]` | Match existing PNGs and copy their ARIA and DOM JSON companions. |
 | `node bin/studio.mjs vrt promote --project <id> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]` | Atomically promote hash-bound, reviewer-approved baselines and return a `rollbackId`. Cross-browser runs are ineligible. |
 | `node bin/studio.mjs vrt revert [--project <id>] --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]` | Restore a previous baseline promotion snapshot after checking for intervening edits. |
 | `node bin/studio.mjs e2e import --project <id> --trace <trace.zip\|dir> [--baseline <prev.zip\|dir>] [--baselines <dir>] [--id <bundleId>] [--note "<what changed>"] [--json]` | Import a Playwright trace or step directory, locate the first divergent step, and print a direct review link. |
@@ -28,6 +29,29 @@ Run CLI commands from a Studio checkout using `node bin/studio.mjs <command>`, v
 | `node bin/studio.mjs push-reel --project <id> --file <reel.json> [--render] [--note "<what changed>"] [--thread <id>] [--callback <url>]` | Create or update a video reel from a JSON spec and print its deep-link. Reusing the ID advances unread rounds when content changes. |
 | `node bin/studio.mjs render-draft --project <id> [--reel <reelId> \| --all]` | Render a local draft when optional local Chrome and `ffmpeg` tools are available. |
 | `node bin/studio.mjs video-diff --project <id> --reel <reelId> [--before <mp4>] [--after <mp4>] [--fps <n>] [--json]` | Compute frame-level SSIM peaks and a 6-frame comparison strip between two drafts (requires `ffmpeg` and `ffprobe`). |
+
+## Regression review
+
+- **Changed / New / Errors / Unchanged** separate differences, first captures, failed or missing captures and clean matches. A new ID starts at round 1. Updated requires a changed prior hash.
+- Set `waitUntil` to `load` (default), `domcontentloaded` or `networkidle` globally or per scenario. Async stylesheet preloads get up to 4 seconds. Fonts settle before scrolling and again after `waitMs`. Each font wait uses `fontWaitMs` (default 4000, maximum 30000).
+- `antiAliasTolerance` defaults to 0.12 on intermediate edge shades. Set it to 0 to use only `colorThreshold`. SSIM measures local structure and pHash compares low frequencies. Smart Pass requires nonzero pixel change, equal dimensions, stable capture, zero runtime/DOM/ARIA blocking findings, edge-only anti-aliasing deltas (no strong non-edge or localized high-contrast clusters), and SSIM >= 0.992 with pHash >= 0.96 and <= 3.5% raw difference.
+- `vrt test --json` returns a `diagnostics` block (`captureErrors`, `unstableIds`, `runtimeErrorIds`, `suspectedNoiseIds`, `smartPassIds`, `newBaselinesCount`, `verifiedGroupsCount`, `calibrationHints`) so coding agents can fix capture noise (`expectStatus`, `allowBlank`, `blockUrls`, `hideSelectors`, `fontWaitMs`) before sending the review link to a human. Never raise `colorThreshold` (> 0.12) or `antiAliasTolerance` (> 0.15) to mask a real visual bug.
+- Run `vrt import-baselines` with `--dry-run --json` first. Exact `<entry.id>.png` wins over `Route_-pricing_chromium_desktop.png` for `/pricing`, followed by normalized names. Paths resolve from the working directory. Existing matches count as skipped unless you pass `--overwrite`. Symlink sources are ignored.
+
+### Agent recommendations and batch decisions
+
+Both `vrt test` and `import-bundle` accept `--assessment "<summary>"` and `--assessment-file <json>`. The file contains the `agentAssessment` object directly. Agent recommendations replace matching IDs and retain other engine suggestions. Inline text overrides the summary.
+
+```json
+{
+  "summary": "Check the revised pricing copy.",
+  "recommendations": [
+    { "id": "new_baselines", "kind": "new_baselines", "label": "Pricing", "verdict": "review", "rationale": "New checkout text", "itemIds": ["pricing_chromium_desktop"] }
+  ]
+}
+```
+
+Verdicts are `approve`, `review` or `caution`. The reviewer decides. Batch approval and Undo require every current pair hash. One stale item rejects the whole batch. `feedback --json` includes `batchDecisions` globally and per bundle with the last 50 actions per bundle. Each lists up to 50 IDs, the full count and a truncation flag. `alignedWithAgent` compares approval with the supplied verdict and is null for Undo or absent advice.
 
 ## Reading feedback, resolving, and settling
 

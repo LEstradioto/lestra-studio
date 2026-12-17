@@ -15,9 +15,15 @@ import {
   createCamera,
   computeColumnLayout,
   columnPointToNormalized,
+  AUTO_PANIC_DEFAULT_MS,
+  AUTO_PANIC_DIFF_DURATION_MS,
+  AUTO_PANIC_DIFF_EVERY_MS,
+  AUTO_PANIC_MAX_MS,
   AUTO_PANIC_MIN_MS,
+  DIFF_MAX_PIXELS,
+  computePinkDiff,
+  fitDiffSize,
   REDUCED_MOTION_PANIC_MS,
-  REDUCED_MOTION_MAX_CYCLES,
   getAutoPanicPolicy,
   resolveShortcut,
   EyeballInspector,
@@ -336,10 +342,15 @@ test("inspector shortcuts.mjs: image-inspector keys, WCAG Tab/Shift+Tab/F6, WCAG
   assert.equal(resolveShortcut({ key: "R", code: "KeyR", shiftKey: true }), null);
   assert.equal(resolveShortcut({ key: "[", code: "BracketLeft", ctrlKey: true }), null);
 
-  // Auto-Panic safety: WCAG 2.3.1 >= 350ms floor & prefers-reduced-motion guard
-  const fast = getAutoPanicPolicy({ requestedMs: 100, reducedMotion: false, explicit: true });
-  assert.equal(fast.allowed, true);
-  assert.equal(fast.intervalMs, AUTO_PANIC_MIN_MS);
+  // Auto-Panic cadence: 250ms flips, a 700ms pink diff every 7s, and no expiry once the reviewer starts it
+  assert.deepEqual(
+    [AUTO_PANIC_MIN_MS, AUTO_PANIC_DEFAULT_MS, AUTO_PANIC_MAX_MS, AUTO_PANIC_DIFF_EVERY_MS, AUTO_PANIC_DIFF_DURATION_MS],
+    [100, 250, 1500, 7000, 700]
+  );
+  assert.deepEqual(getAutoPanicPolicy(), { allowed: true, intervalMs: 250, maxDurationMs: Infinity });
+  assert.equal(getAutoPanicPolicy({ requestedMs: 20 }).intervalMs, AUTO_PANIC_MIN_MS);
+  assert.equal(getAutoPanicPolicy({ requestedMs: 9000 }).intervalMs, AUTO_PANIC_MAX_MS);
+  assert.ok(Number.isFinite(getAutoPanicPolicy({ explicit: false }).maxDurationMs));
 
   const reducedAuto = getAutoPanicPolicy({ requestedMs: 450, reducedMotion: true, explicit: false });
   assert.equal(reducedAuto.allowed, false, "Auto-Panic must never auto-start under prefers-reduced-motion");
@@ -347,7 +358,7 @@ test("inspector shortcuts.mjs: image-inspector keys, WCAG Tab/Shift+Tab/F6, WCAG
   const reducedExplicit = getAutoPanicPolicy({ requestedMs: 450, reducedMotion: true, explicit: true });
   assert.equal(reducedExplicit.allowed, true);
   assert.equal(reducedExplicit.intervalMs, REDUCED_MOTION_PANIC_MS);
-  assert.equal(reducedExplicit.maxCycles, REDUCED_MOTION_MAX_CYCLES);
+  assert.equal(reducedExplicit.maxDurationMs, Infinity);
 
   // Verify custom element class & styles are safely importable in Node
   assert.equal(typeof EyeballInspector, "function");
@@ -355,8 +366,28 @@ test("inspector shortcuts.mjs: image-inspector keys, WCAG Tab/Shift+Tab/F6, WCAG
   assert.ok(INSPECTOR_STYLES.includes("@container"));
   assert.ok(INSPECTOR_STYLES.includes("prefers-contrast: more"));
   assert.ok(INSPECTOR_STYLES.includes("[hidden]"), "Stylesheet must enforce [hidden] display:none over display:flex");
-  assert.ok(INSPECTOR_STYLES.includes(".eb-pair-stack"), "Difference gain must be applied to isolated pair wrapper after blend");
-  assert.ok(!/\.eb-layer-cand\s*\{[^}]*filter:\s*brightness/.test(INSPECTOR_STYLES), "Difference gain must NOT be on .eb-layer-cand before mix-blend-mode");
+  assert.ok(INSPECTOR_STYLES.includes('[data-auto-panic-flash="true"] .eb-layer-diff'));
+  assert.doesNotMatch(INSPECTOR_STYLES, /onion|heatmap|mix-blend-mode|"difference"/);
+});
+
+test("pink diff flags changed pixels, honors tolerance, drops lone noise and caps huge pages", () => {
+  const px = (...rows) => new Uint8ClampedArray(rows.flat().flatMap(v => [v, v, v, 255]));
+  const before = px([0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]);
+  const after = px([10, 0, 0, 0], [0, 0, 0, 200], [0, 0, 0, 200]);
+  const pink = diff => Array.from({ length: 12 }, (_, i) => i).filter(i => diff.data[i * 4 + 3]);
+
+  const exact = computePinkDiff(before, after, 4, 3);
+  assert.deepEqual([exact.changed, pink(exact)], [3, [0, 7, 11]]);
+  assert.deepEqual([...exact.data.slice(0, 4)], [255, 46, 147, 255]);
+  assert.deepEqual([...exact.data.slice(4, 8)], [0, 0, 0, 0]);
+  assert.deepEqual(pink(computePinkDiff(before, after, 4, 3, { tolerance: 9 })), [0, 7, 11]);
+  assert.deepEqual(pink(computePinkDiff(before, after, 4, 3, { tolerance: 10 })), [7, 11]);
+  assert.deepEqual(pink(computePinkDiff(before, after, 4, 3, { antiAlias: true })), [7, 11]);
+
+  const page = fitDiffSize(1920, 14000);
+  assert.ok(page.width * page.height <= DIFF_MAX_PIXELS);
+  assert.ok(Math.abs(page.height / page.width - 14000 / 1920) < 0.02);
+  assert.deepEqual(fitDiffSize(800, 600), { width: 800, height: 600, scale: 1 });
 });
 
 test("HTTP server serves /inspector/*.mjs safely, rejects path traversal, and upgrades GET /", async () => {

@@ -1,18 +1,21 @@
 /**
  * Pure image-inspector keyboard resolver & Auto-Panic safety policy.
- * Covers the inspector's own keys (flip, lenses, zoom, variants, decisions) and WCAG AA / 2.1.4 / 2.3.1 rules.
+ * Covers the inspector's own keys (flip, lenses, zoom, variants, decisions) and the WCAG AA / 2.1.4 rules.
  * App-level keys (mode and project zapping, recording, other modes) live in the host app's keymap.
  */
 
-export const AUTO_PANIC_MIN_MS = 350; // WCAG 2.3.1 floor (< 3 flashes/sec)
-export const AUTO_PANIC_MAX_MS = 1200;
-export const AUTO_PANIC_DEFAULT_MS = 450;
+// 250ms is two full flashes per second, under the WCAG 2.3.1 limit of three. Faster settings are the reviewer's own choice.
+export const AUTO_PANIC_MIN_MS = 100;
+export const AUTO_PANIC_MAX_MS = 1500;
+export const AUTO_PANIC_DEFAULT_MS = 250;
+export const AUTO_PANIC_DIFF_EVERY_MS = 7000;
+export const AUTO_PANIC_DIFF_DURATION_MS = 700;
 export const AUTO_PANIC_MAX_DURATION_MS = 30000;
 export const REDUCED_MOTION_PANIC_MS = 1000;
-export const REDUCED_MOTION_MAX_CYCLES = 10;
 
 /**
- * Resolve Auto-Panic timing & safety policy honoring WCAG 2.3.1 and prefers-reduced-motion.
+ * Resolve Auto-Panic timing. An explicit start runs until the reviewer stops it; an implicit one
+ * expires, and never starts under prefers-reduced-motion.
  */
 export function getAutoPanicPolicy({
   requestedMs = AUTO_PANIC_DEFAULT_MS,
@@ -23,27 +26,10 @@ export function getAutoPanicPolicy({
     AUTO_PANIC_MAX_MS,
     Math.max(AUTO_PANIC_MIN_MS, Number.isFinite(requestedMs) ? Math.round(requestedMs) : AUTO_PANIC_DEFAULT_MS)
   );
-  if (reducedMotion) {
-    if (!explicit) {
-      return {
-        allowed: false,
-        intervalMs: Math.max(REDUCED_MOTION_PANIC_MS, clamped),
-        maxCycles: REDUCED_MOTION_MAX_CYCLES,
-        maxDurationMs: AUTO_PANIC_MAX_DURATION_MS,
-      };
-    }
-    return {
-      allowed: true,
-      intervalMs: Math.max(REDUCED_MOTION_PANIC_MS, clamped),
-      maxCycles: REDUCED_MOTION_MAX_CYCLES,
-      maxDurationMs: AUTO_PANIC_MAX_DURATION_MS,
-    };
-  }
   return {
-    allowed: true,
-    intervalMs: clamped,
-    maxCycles: Infinity,
-    maxDurationMs: AUTO_PANIC_MAX_DURATION_MS,
+    allowed: explicit || !reducedMotion,
+    intervalMs: reducedMotion ? Math.max(REDUCED_MOTION_PANIC_MS, clamped) : clamped,
+    maxDurationMs: explicit ? Infinity : AUTO_PANIC_MAX_DURATION_MS,
   };
 }
 

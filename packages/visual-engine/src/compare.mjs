@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { alignBands, computeBandDiffRatio } from "../../band-align/src/band-align.mjs";
+import { computeSsim, computePerceptualHash, comparePerceptualHash, evaluateSmartPass } from "./metrics.mjs";
 import { decodePng, encodePng } from "./png.mjs";
 
 const roles = new Set(["button", "link", "textbox", "checkbox", "radio", "combobox", "tab", "menuitem", "dialog", "heading"]);
@@ -256,20 +257,41 @@ function rawDiff(a, b, width, height, threshold, aaTolerance, generateDiffPng) {
   const overlap = Math.min(a.width, b.width) * Math.min(a.height, b.height);
   const area = a.width * a.height + b.width * b.height - overlap;
   const limit = 35215 * threshold ** 2, edgeLimit = 35215 * Math.min(1, threshold + aaTolerance) ** 2;
+  const strongLimit = 35215 * 0.22 * 0.22;
   // Two thin, perpendicular captures can have a disproportionately large bounding rectangle.
   const canvas = generateDiffPng && width * height <= 64_000_000 ? new Uint8Array(width * height * 4) : null;
-  let pixels = 0;
+  const tilesX = Math.ceil(width / 16);
+  const strongByTile = new Map();
+  let pixels = 0, nonEdgeDiffPixels = 0, strongDiffPixels = 0, strongNonEdgeDiffPixels = 0, maxTileStrongPixels = 0;
   for (let y = 0; y < height; y++) {
     const wa = y < a.height ? a.width : 0, wb = y < b.height ? b.width : 0;
     const rowWidth = Math.max(wa, wb);
+    const tileRow = (y >> 4) * tilesX;
     for (let x = 0; x < rowWidth; x++) {
       const i = (y * a.width + x) * 4, j = (y * b.width + x) * 4;
       let changed = x >= wa || x >= wb;
+      let isEdge = false;
+      let isStrong = changed;
       if (!changed) {
         const distance = colorDistance(a.data, i, b.data, j);
-        changed = distance > limit && (distance > edgeLimit || !(edgeTone(a, x, y) && edgeTone(b, x, y)));
+        if (distance > limit) {
+          isEdge = edgeTone(a, x, y) && edgeTone(b, x, y);
+          changed = distance > edgeLimit || !isEdge;
+          isStrong = changed && distance > strongLimit;
+        }
       }
-      if (changed) pixels++;
+      if (changed) {
+        pixels++;
+        if (!isEdge) nonEdgeDiffPixels++;
+        if (isStrong) {
+          strongDiffPixels++;
+          if (!isEdge) strongNonEdgeDiffPixels++;
+          const tileKey = tileRow + (x >> 4);
+          const count = (strongByTile.get(tileKey) || 0) + 1;
+          strongByTile.set(tileKey, count);
+          if (count > maxTileStrongPixels) maxTileStrongPixels = count;
+        }
+      }
       if (!canvas) continue;
       const k = (y * width + x) * 4;
       if (changed) {
@@ -284,13 +306,15 @@ function rawDiff(a, b, width, height, threshold, aaTolerance, generateDiffPng) {
   }
   return {
     rawDiffPixels: pixels, rawDiffPct: 100 * pixels / area,
+    nonEdgeDiffPixels, strongDiffPixels, strongNonEdgeDiffPixels, maxTileStrongPixels,
     diffPngBuffer: pixels && canvas ? encodePng(width, height, canvas) : null,
   };
 }
 
 export function compareVisualPair({
   beforePng, afterPng, beforeAria = null, afterAria = null, beforeDom = null, afterDom = null,
-  colorThreshold = 0.1, antiAliasTolerance = 0, chromeBand = null, generateDiffPng = true,
+  colorThreshold = 0.1, antiAliasTolerance = 0.12, chromeBand = null, generateDiffPng = true,
+  pageErrorsCount = 0, consoleErrorsCount = 0, stable = true,
 }) {
   if (![colorThreshold, antiAliasTolerance].every(value => Number.isFinite(value) && value >= 0 && value <= 1)) {
     throw new RangeError("Color threshold and anti-alias tolerance must be between 0 and 1");
@@ -303,6 +327,10 @@ export function compareVisualPair({
   const result = {
     width, height, beforeWidth: a.width, beforeHeight: a.height, sizeMismatch,
     rawDiffPixels: null, rawDiffPct: null, alignedDiffPct: null, bands: null, diffPngBuffer: null,
+    colorThreshold, antiAliasTolerance, totalPixels: a.width * a.height + b.width * b.height -
+      Math.min(a.width, b.width) * Math.min(a.height, b.height),
+    ssim: null, phashSimilarity: null, beforeHash: null, afterHash: null,
+    confidence: null, smartPass: false, smartPassReason: "Unavailable pixels",
     ariaFindings, domFindings, chromeBandHash: null, unchanged: false,
   };
   if (!a.data || !b.data) return result;
@@ -310,6 +338,17 @@ export function compareVisualPair({
   result.bands = alignBands(a, b);
   const aligned = computeBandDiffRatio(a, b, result.bands);
   result.alignedDiffPct = 100 * aligned.overallDiffRatio;
+  result.ssim = computeSsim(a, b);
+  result.beforeHash = computePerceptualHash(a);
+  result.afterHash = computePerceptualHash(b);
+  result.phashSimilarity = comparePerceptualHash(result.beforeHash, result.afterHash).similarity;
+  const assessment = evaluateSmartPass({
+    ...result, sameDimensions: !sizeMismatch, pageErrorsCount, consoleErrorsCount, stable,
+  });
+  result.confidence = assessment.score;
+  result.smartPass = assessment.smartPass;
+  result.smartPassReason = assessment.reason;
+  result.status = assessment.verdict;
   if (!sizeMismatch && chromeBand) result.chromeBandHash = bandHash(a, b, chromeBand);
   result.unchanged = !sizeMismatch && result.rawDiffPixels === 0 &&
     ariaFindings.every(f => f.severity === "low") && domFindings.every(f => f.severity === "low");

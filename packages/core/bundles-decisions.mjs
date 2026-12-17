@@ -1,15 +1,15 @@
 import path from "node:path";
 import { PROJECTS_DIR, assertSafeSegment, readJsonSafe, resolveInside, writeJsonAtomic } from "./storage.mjs";
 import {
-  INVALID_CAPTURES, ROUNDS_FILE, roundFields, seenFields, localAsset, bundleKind,
+  INVALID_CAPTURES, ROUNDS_FILE, roundFields, seenFields, isUnread, localAsset, bundleKind,
   baselineState, itemHash, readRounds, bundleItems, bundleItemId, defaultItemVariant,
   variantId, isReference, arenaVariantIds, arenaState, bundlesRoot, withBundleLock,
   normalizeChromeGroups
 } from "./bundles-schema.mjs";
 import {
-  VALID_DECISIONS, isoTimeMs, readBundleDecisions, writeBundleDecisions, staleDecision
+  VALID_DECISIONS, isoTimeMs, writeBundleDecisions, staleDecision
 } from "./bundles-sidecar.mjs";
-import { loadBundle } from "./bundles-reader.mjs";
+import { loadBundle, readBundleDecisions } from "./bundles-reader.mjs";
 
 function invalidArena(message) {
   throw Object.assign(new Error(message), { statusCode: 400, code: "INVALID_ARENA" });
@@ -291,5 +291,155 @@ export function saveBundleGroupDecision(projectId, bundleId, payload, rootDir = 
     const bundle = loadBundle(projectId, bId, rootDir);
     if (restore) return { bundle, restoredIds: ids };
     return { bundle, groupId: payload.groupId, status: payload.status, appliedIds: ids, excludedIds, appliedAt: now, previousDecisions };
+  });
+}
+
+function batchError(statusCode, code, message, details) {
+  throw Object.assign(new Error(message), { statusCode, code, ...details });
+}
+
+function batchTargets(payload, restore) {
+  const targets = restore ? payload.restoreEntries : payload?.itemIds;
+  if (!Array.isArray(targets) || !targets.length) batchError(400, "EMPTY_BATCH", "Select at least one item.");
+  if (restore) {
+    const appliedMs = isoTimeMs(payload.appliedAt);
+    if (appliedMs < 0) {
+      batchError(400, "INVALID_BATCH", "A valid batch timestamp (appliedAt) is required for restore.");
+    }
+  }
+  const hashes = payload.expectedHashes;
+  const validHashes = hashes && typeof hashes === "object" && !Array.isArray(hashes);
+  const expectedTs = payload.expectedUpdatedAt;
+  const validExpectedTs = expectedTs && typeof expectedTs === "object" && !Array.isArray(expectedTs);
+  const ids = new Set();
+  return targets.map(target => {
+    const entry = restore ? target : {
+      itemId: target, status: payload.status, comment: payload.comment,
+      expectedHash: validHashes && typeof target === "string" && Object.hasOwn(hashes, target) ? hashes[target] : undefined,
+      expectedUpdatedAt: validExpectedTs && typeof target === "string" && Object.hasOwn(expectedTs, target) ? expectedTs[target] : undefined,
+    };
+    if (typeof entry?.itemId !== "string" || !entry.itemId.trim()) {
+      batchError(400, "EMPTY_BATCH", "Expected a non-empty item ID.");
+    }
+    if (ids.has(entry.itemId) || !VALID_DECISIONS.has(entry.status) ||
+        (entry.comment !== undefined && typeof entry.comment !== "string")) {
+      batchError(400, "INVALID_BATCH", "Expected unique items with valid decisions and comments.");
+    }
+    ids.add(entry.itemId);
+    return entry;
+  });
+}
+
+export function saveBundleBatchDecision(projectId, bundleId, payload, rootDir = PROJECTS_DIR, opts = {}) {
+  const dir = resolveInside(bundlesRoot(projectId, rootDir), assertSafeSegment(bundleId, "bundleId"));
+  const restore = payload?.restoreEntries !== undefined;
+  const entries = batchTargets(payload, restore);
+  const appliedMs = restore ? isoTimeMs(payload.appliedAt) : -1;
+  const { batchKind = "custom", assessmentId = null, agentVerdict = null } = payload;
+  if (typeof batchKind !== "string" || (!restore && !["new_baselines", "smart_pass", "filtered", "custom"].includes(batchKind)) ||
+      (assessmentId !== null && typeof assessmentId !== "string") ||
+      ![null, "approve", "review", "caution"].includes(agentVerdict)) {
+    batchError(400, "INVALID_BATCH", "Invalid batch metadata.");
+  }
+  return withBundleLock(dir, () => {
+    const spec = readJsonSafe(localAsset(dir, "review-bundle.json"), null);
+    if (!spec) batchError(404, "ITEM_NOT_FOUND", "Bundle not found.");
+    const items = new Map(bundleItems(spec).map((item, i) => [bundleItemId(item, i), item]));
+    const kind = bundleKind(spec);
+    const rounds = readRounds(dir);
+    const state = readBundleDecisions(dir);
+    const now = nextDecisionTime(state);
+    const staleItemIds = [], invalidItemIds = [], changedItemIds = [], previousStates = [], seen = [], restoreUnread = [];
+    for (const entry of entries) {
+      const { itemId, status, expectedHash } = entry;
+      const item = items.get(itemId);
+      if (!item) batchError(404, "ITEM_NOT_FOUND", "Bundle item not found.");
+      const pairHash = (kind !== "regression" && rounds[itemId]?.hash) || itemHash(dir, item, kind);
+      if (expectedHash !== pairHash) staleItemIds.push(itemId);
+      if (status === "approved" && INVALID_CAPTURES.has(baselineState(item, kind))) invalidItemIds.push(itemId);
+      const hadEntry = Object.hasOwn(state.decisions, itemId);
+      const prev = hadEntry ? state.decisions[itemId] : null;
+      if (restore) {
+        if (isoTimeMs(prev?.updatedAt) > appliedMs) changedItemIds.push(itemId);
+        continue;
+      }
+      if (entry.expectedUpdatedAt !== undefined && (prev?.updatedAt ?? null) !== entry.expectedUpdatedAt) {
+        changedItemIds.push(itemId);
+      }
+      const tracking = rounds[itemId] || {};
+      const variant = prev?.variant || defaultItemVariant(item);
+      previousStates.push({
+        itemId,
+        hadEntry,
+        status: prev?.status || "pending",
+        variant,
+        comment: prev?.comment || "",
+        decisionHash: prev?.decisionHash ?? null,
+        decisionRound: prev?.decisionRound ?? null,
+        updatedAt: prev?.updatedAt ?? null,
+        ...arenaFields(item.variants, prev?.arena),
+        expectedHash: pairHash,
+        wasUnread: isUnread(tracking),
+      });
+      seen.push({ itemId, pairHash });
+    }
+    if (invalidItemIds.length) batchError(400, "INVALID_CAPTURE", "Approval requires valid captures.", { invalidItemIds });
+    if (staleItemIds.length) batchError(409, "STALE_DECISION", "Reload changed comparisons.", { staleItemIds });
+    if (changedItemIds.length) batchError(409, "CONCURRENT_CHANGE", "Decisions changed concurrently.", { changedItemIds });
+
+    if (restore) {
+      for (const entry of entries) {
+        const { itemId, status, decisionHash, decisionRound } = entry;
+        const item = items.get(itemId);
+        if (entry.hadEntry === false) {
+          delete state.decisions[itemId];
+        } else {
+          state.decisions[itemId] = {
+            status,
+            variant: entry.variant || defaultItemVariant(item),
+            comment: entry.comment ?? "",
+            updatedAt: entry.updatedAt ?? null,
+            ...(decisionHash ? { decisionHash } : {}),
+            ...(decisionRound != null ? { decisionRound } : {}),
+            ...arenaFields(item.variants, undefined, { arena: entry.arena }),
+          };
+        }
+        if (entry.wasUnread === true) {
+          const pairHash = (kind !== "regression" && rounds[itemId]?.hash) || itemHash(dir, item, kind);
+          restoreUnread.push({ itemId, pairHash });
+        }
+      }
+    } else {
+      for (const prev of previousStates) {
+        const item = items.get(prev.itemId);
+        const tracking = rounds[prev.itemId] || {};
+        state.decisions[prev.itemId] = {
+          status: payload.status,
+          variant: prev.variant,
+          comment: payload.comment !== undefined ? String(payload.comment) : prev.comment,
+          updatedAt: now,
+          decisionHash: prev.expectedHash,
+          decisionRound: tracking.round || 1,
+          ...arenaFields(item.variants, prev.arena, { status: payload.status }, prev.variant),
+        };
+      }
+    }
+
+    const updatedIds = entries.map(entry => entry.itemId);
+    const status = restore ? "restore" : payload.status;
+    const alignedWithAgent = restore || !agentVerdict ? null :
+      agentVerdict === "approve" ? status === "approved" : status !== "approved";
+    state.batchHistory = [...(state.batchHistory || []), {
+      at: now, status, batchKind, assessmentId, agentVerdict, count: updatedIds.length,
+      itemIds: updatedIds.slice(0, 50), truncated: updatedIds.length > 50, alignedWithAgent,
+    }].slice(-50);
+    state.updatedAt = now;
+    writeBundleDecisions(dir, state, spec, { ...opts, excludeItemIds: new Set(updatedIds) });
+    if (!restore) writeSeenBatch(dir, rounds, seen, false);
+    else if (restoreUnread.length) writeSeenBatch(dir, rounds, restoreUnread, true);
+    return {
+      ok: true, updatedIds, previousStates, appliedAt: now, status, batchKind,
+      state: loadBundle(projectId, bundleId, rootDir),
+    };
   });
 }

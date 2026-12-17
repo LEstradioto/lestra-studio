@@ -1,9 +1,11 @@
-import { filterByBucket } from "../../core/buckets.mjs";
+import { filterByBucket, isInvalidCapture } from "../../core/buckets.mjs";
 import { itemScopeKey, arenaHideElimByKey, isBlindVlmHidden, itemArenaState, variantDisplayLabel } from "./arena-state.mjs";
 import { formatDecimal, t as tr } from "../../core/i18n.mjs";
 // Design review model: bundles, the filtered queue, the current item, its images and eval signal.
 /* ───────── Design Carrossel (<eyeball-inspector> 120fps) ───────── */
 import { apiUrl, currentProject, ui } from "../../core/context.mjs";
+
+export { isInvalidCapture };
 
 export function activeViewedVariant(item, proj = currentProject(), bundle = null) {
   if (!item) return null;
@@ -72,11 +74,6 @@ export function activeAnchorId(item, proj = currentProject(), bundle = null) {
 
 function currentDesignBundle(proj = currentProject()) {
   return proj?.bundles?.find((x) => x.id === ui.bundleId) || proj?.bundles?.[0] || null;
-}
-
-export function isInvalidCapture(item) {
-  const bs = String(item?.baselineState || "").trim().toLowerCase();
-  return bs === "capture_error" || bs === "missing";
 }
 
 export function itemEvalData(item, proj = currentProject(), bundle = null) {
@@ -318,7 +315,7 @@ export function buildEvalSignal(item, proj = currentProject(), bundle = null) {
   const lead = [item.id, item.surface].filter(Boolean).join(" · ");
   const monoText = monoSegments.join(" · ");
   const shortVlm = vlmNote ? tr("aiSummary", { first: vlmNote.slice(0, 44), second: vlmNote.length > 44 ? "…" : "" }) : "";
-  const fullText = [lead, evaluating ? "avaliando…" : monoText, shortVlm].filter(Boolean).join(" · ");
+  const fullText = [lead, evaluating ? tr("evaluating") : monoText, shortVlm].filter(Boolean).join(" · ");
 
   return { severity, alertsCount, evaluating, lead, monoText, shortVlm, findings, fullText };
 }

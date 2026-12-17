@@ -1,7 +1,7 @@
 import { renderAll } from "../core/runtime.mjs";
 import { textItemsForProject } from "../modules/texts/model.mjs";
 import { resetItemState } from "../modules/design/stage.mjs";
-import { bucketOf, isItemUnread, normalizeBucketFilter } from "../core/buckets.mjs";
+import { activeBuckets, bucketOf, isItemUnread, normalizeBucketFilter } from "../core/buckets.mjs";
 import { t as tr } from "../core/i18n.mjs";
 import { esc, safeSet, toggleInstantNoAnim, ui } from "../core/context.mjs";
 import { allQueueItems, itemHasAlerts } from "../modules/design/model.mjs";
@@ -16,17 +16,27 @@ export const BUCKET_META = [
   { id: "out", get label() { return tr("excludedLower"); }, get title() { return tr("excluded"); } },
 ];
 
+/** Regression runs call their diffs "Changed" and split off first captures and failures. */
+const REGRESSION_BUCKET_META = [
+  { id: "todo", get label() { return tr("changedLower"); }, get title() { return tr("changedBucket"); } },
+  { id: "new_baseline", get label() { return tr("newBaselineLower"); }, get title() { return tr("newBaselineBucket"); } },
+  ...BUCKET_META.slice(1),
+  { id: "error", get label() { return tr("errorsLower"); }, get title() { return tr("errorsBucket"); } },
+];
+
+/** `active` is the size of the default queue; `open` is what still waits for a decision or a recapture. */
 export function countBuckets(kind, items, ctx = {}) {
-  const c = { todo: 0, warn: 0, done: 0, out: 0, unchanged: 0, alerts: 0, unread: 0, active: 0, total: items.length };
+  const c = { todo: 0, warn: 0, done: 0, out: 0, unchanged: 0, error: 0, new_baseline: 0, alerts: 0, unread: 0, active: 0, open: 0, total: items.length };
   for (const it of items) {
     const b = bucketOf(kind, it, ctx);
     c[b] = (c[b] || 0) + 1;
-    if (b !== "out" && b !== "unchanged") c.active += 1;
+    if (["todo", "warn", "new_baseline"].includes(b) || (b === "error" && it.decision !== "rejected")) c.open += 1;
     if (isItemUnread(kind, it)) c.unread += 1;
     if (kind === "design" && !it.isTechnicalPolish && itemHasAlerts(it, ctx.proj, ctx.bundle)) {
       c.alerts += 1;
     }
   }
+  c.active = activeBuckets(c, ctx.bundle).reduce((sum, b) => sum + c[b], 0);
   return c;
 }
 
@@ -34,8 +44,7 @@ export function activeWorkCountsForProject(p) {
   if (!p) return { design: 0, reels: 0, texts: 0, guide: 0, total: 0 };
   let design = 0;
   for (const b of p.bundles || []) {
-    const c = countBuckets("design", allQueueItems(b), { proj: p, bundle: b });
-    design += c.todo + c.warn;
+    design += countBuckets("design", allQueueItems(b), { proj: p, bundle: b }).open;
   }
   const reelsC = countBuckets("reels", p.reels || [], { proj: p });
   const reels = reelsC.todo + reelsC.warn;
@@ -45,7 +54,8 @@ export function activeWorkCountsForProject(p) {
   return { design, reels, texts, guide: 0, total: design + reels };
 }
 
-export function statusRulerHtml(counts, activeFilter, { mode = "design", compact = false, showAlerts = false } = {}) {
+export function statusRulerHtml(counts, activeFilter, { mode = "design", compact = false, showAlerts = false, regression = false } = {}) {
+  const meta = regression ? REGRESSION_BUCKET_META : BUCKET_META;
   const cur = normalizeBucketFilter(activeFilter);
   const pills = [];
   if ((counts.unread || 0) > 0 || cur === "unread") {
@@ -55,7 +65,7 @@ export function statusRulerHtml(counts, activeFilter, { mode = "design", compact
       <span class="dot unread" aria-hidden="true"></span><span class="sr-lbl">${tr("updatedBucket")}</span><span class="sr-n">(${n})</span>${on ? `<span class="sr-x" aria-hidden="true">×</span>` : ""}
     </button>`);
   }
-  for (const b of BUCKET_META) {
+  for (const b of meta) {
     const n = counts[b.id] || 0;
     if (n === 0 && cur !== b.id) continue;
     const on = cur === b.id;
@@ -79,10 +89,10 @@ export function statusRulerHtml(counts, activeFilter, { mode = "design", compact
       ? tr("returnToActiveQueueHideUnchanged")
       : tr("showUnchangedItems", { value: n });
     pills.push(`<button type="button" class="sr-pill unchanged ${on ? "on" : ""}" data-sr-mode="${esc(mode)}" data-sr-bucket="unchanged" aria-pressed="${on}" title="${esc(tip)}" aria-label="${esc(tr("unchangedCount", { unchanged: n }))}">
-      <span class="dot unchanged" aria-hidden="true"></span><span class="sr-n">${n}</span><span class="sr-lbl">iguais</span>${on ? `<span class="sr-x" aria-hidden="true">×</span>` : ""}
+      <span class="dot unchanged" aria-hidden="true"></span><span class="sr-n">${n}</span><span class="sr-lbl">${tr("unchangedBucket")}</span>${on ? `<span class="sr-x" aria-hidden="true">×</span>` : ""}
     </button>`);
   }
-  const segs = BUCKET_META.filter((b) => (counts[b.id] || 0) > 0).map((b) => {
+  const segs = meta.filter((b) => (counts[b.id] || 0) > 0).map((b) => {
     const dim = cur !== "active" && cur !== "all" && cur !== b.id;
     return `<span class="sr-seg ${b.id} ${dim ? "dim" : ""}" style="flex:${counts[b.id]} 1 0%"></span>`;
   }).join("");
@@ -138,9 +148,11 @@ export function initFilmstripTracking() {
 let hoverCardOpenTimer = null;
 let hoverCardLastHideTs = 0;
 
-export function bucketFilterShortLabel(filter) {
+export function bucketFilterShortLabel(filter, { regression = false } = {}) {
   const f = normalizeBucketFilter(filter);
-  if (f === "todo") return tr("toDo");
+  if (f === "todo") return regression ? tr("changedBucket") : tr("toDo");
+  if (f === "new_baseline") return tr("newBaselineBucket");
+  if (f === "error") return tr("errorsBucket");
   if (f === "warn") return tr("adjust");
   if (f === "done") return tr("done");
   if (f === "out") return tr("excluded");
@@ -440,7 +452,7 @@ export function stripDotsHtml(mode, items, activeIdx, getBucket, { getLabel = nu
       }
     }
     const rawLabel = typeof getLabel === "function" ? String(getLabel(it, i) || "").trim() : "";
-    const aria = rawLabel ? tr("jumpToItem", { first: i + 1, total, rawLabel, fourth: unread ? " (atualizado)" : "" }) : tr("goToItemOf", { first: i + 1, total });
+    const aria = rawLabel ? tr("jumpToItem", { first: i + 1, total, rawLabel, fourth: unread ? ` (${tr("updatedLower")})` : "" }) : tr("goToItemOf", { first: i + 1, total });
     const dist = Math.abs(i - cur);
     dots.push(`<button type="button" class="strip-dot-btn strip-dot ${isActive ? "on" : ""} ${esc(bkt)} ${unread ? "is-unread" : ""} ${edgeCls}" data-strip-dot-idx="${i}" data-dist="${dist}" aria-label="${esc(aria)}" aria-current="${isActive ? "true" : "false"}" title="${esc(aria)}"><span class="strip-dot-pill" aria-hidden="true"></span></button>`);
   }

@@ -150,6 +150,24 @@
   background: transparent;
   border: 1px solid color-mix(in srgb, var(--st-warn) 34%, transparent);
 }
+.grp-act.neutral { color: var(--ink); background: var(--hover); border: 1px solid var(--line-2); }
+.batch-bar { gap: 10px; padding: 5px 5px 5px 10px; }
+.batch-verdict {
+  flex-shrink: 0; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap;
+  color: var(--ink-2); background: var(--hover);
+}
+.batch-verdict.approve { color: var(--st-done); background: color-mix(in srgb, var(--st-done) 14%, transparent); }
+.batch-verdict.review, .batch-verdict.caution { color: var(--st-warn); background: color-mix(in srgb, var(--st-warn) 14%, transparent); }
+.batch-copy { display: flex; flex-direction: column; min-width: 0; max-width: 360px; }
+.batch-title, .batch-why { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-title { font-size: 12px; font-weight: 600; color: var(--ink); }
+.batch-why { font-size: 11px; color: var(--ink-2); }
+@media (max-width: 640px) {
+  .batch-bar { flex-wrap: wrap; }
+  .batch-copy { flex: 1 1 0; max-width: none; }
+  .batch-why { white-space: normal; }
+  .batch-bar .grp-act { flex: 1 1 100%; justify-content: center; }
+}
 .group-pop {
   position: absolute; z-index: 12; left: 50%; bottom: calc(100% + 7px);
   transform: translateX(-50%) scale(.97) translateY(4px); transform-origin: bottom center;

@@ -40,3 +40,10 @@ export async function revertBaselines(opts) {
   const { revertBaselines: fn } = await import("./baselines.mjs");
   return fn(opts);
 }
+
+export { computeSsim, computePerceptualHash, comparePerceptualHash, evaluateSmartPass } from "./metrics.mjs";
+
+export async function importLegacyBaselines(opts) {
+  const { importLegacyBaselines: fn } = await import("./baselines.mjs");
+  return fn(opts);
+}

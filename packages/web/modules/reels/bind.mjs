@@ -4,6 +4,7 @@ import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
 // Event wiring for the rendered Vídeos view: players, compare controls, notes drawer and resize.
 import { STATUS_LABEL, esc, projPath, send, toast, ui } from "../../core/context.mjs";
 import { undoLast } from "../../core/undo.mjs";
+import { exitUpdatesQueue } from "../../core/updates-queue.mjs";
 import { openCommandPalette } from "../../shell/command-palette.mjs";
 import {
   bindFilmstripInteractions, bindStripDots, clearStripPeekTimer, hideFsHoverCard, setBucketFilter,
@@ -108,6 +109,7 @@ export function bindReels(proj) {
     if (!target || target.id === ui.reelId) return;
     hideFsHoverCard();
     closeFrameAnnotator({ skipPendingFlush: true });
+    exitUpdatesQueue({ silent: true });
     ui.pinnedInFilter.reels = null;
     finalizeReelLiveNote({ clearInput: true });
     ui.reelId = target.id;
@@ -124,6 +126,7 @@ export function bindReels(proj) {
       ui.stripPeek.reels = false;
       clearStripPeekTimer("reels");
       if (same) { syncStripClasses("reels"); return; }
+      exitUpdatesQueue({ silent: true });
       closeFrameAnnotator({ skipPendingFlush: true });
       ui.pinnedInFilter.reels = null;
       finalizeReelLiveNote({ clearInput: true });

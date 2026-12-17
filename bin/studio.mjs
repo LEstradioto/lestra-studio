@@ -13,9 +13,10 @@ import {
   setBundleLifecycle,
   unarchiveBundle,
 } from "../packages/core/bundles.mjs";
+import { mergeAgentAssessment } from "../packages/core/bundles-schema.mjs";
 import { getProjectHistory } from "../packages/core/history.mjs";
 import { listAnnotations, resolveAnnotation, resolveAnnotationFrameFile } from "../packages/core/annotations.mjs";
-import { feedbackRevision } from "../packages/core/feedback.mjs";
+import { batchDecisions, feedbackRevision } from "../packages/core/feedback.mjs";
 import { recordingFeedback } from "../packages/core/recordings.mjs";
 import { settleProject } from "../packages/core/settle.mjs";
 import { cleanupResolvedTexts, listTexts, setTextLifecycle } from "../packages/core/texts.mjs";
@@ -50,12 +51,23 @@ function parseArgs(argv) {
   return { pos, flags };
 }
 
+function assessmentFlags() {
+  const file = flags["assessment-file"], summary = flags.assessment;
+  if (file === undefined && summary === undefined) return;
+  if (file === true || summary === true) throw new Error("Expected assessment text or a JSON file path");
+  const assessment = file ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+  if (!assessment || typeof assessment !== "object" || Array.isArray(assessment)) throw new Error("Invalid assessment file");
+  if (summary !== undefined) assessment.summary = summary;
+  return mergeAgentAssessment(null, assessment);
+}
+
 function submitBundle() {
   const projectId = flags.project;
   const dir = flags.dir || pos[1];
   if (!projectId || !dir) throw new Error(`Usage: lestra-studio ${cmd} --project <id> --dir <directory> [--id <bundleId>]`);
   const bundle = importBundle(projectId, dir, {
     kind: flags.kind,
+    agentAssessment: assessmentFlags(),
     bundleId: flags.id,
     note: typeof flags.note === "string" ? flags.note : "",
     sourceThreadId: flags.thread || "",
@@ -90,6 +102,7 @@ function bundleFeedback(bundle) {
   });
   return {
     id, title, kind, runId, run, counts, technicalPolishApproved, decided,
+    batchDecisions: batchDecisions(bundle), agentAssessment: bundle.agentAssessment,
     verifiedGroups: bundle.chromeGroups.filter(g => g.verified === true)
       .map(({ id, label, viewport, browser, itemIds }) => ({ id, label, viewport, browser, itemIds, verified: true })),
     eligibleBaselinePromotions: decided.filter(i => i.baselinePromotionEligible),
@@ -164,7 +177,18 @@ try {
       `Video ${projectId}/${reelId} · max=${videoDiff.maxDiff} · peaks=${videoDiff.peaks.length}`);
   } else if (cmd === "vrt") {
     const subcmd = pos[1];
-    if (subcmd === "test") {
+    if (subcmd === "import-baselines") {
+      if (!["from", "config", "baselines"].every(key => typeof flags[key] === "string" && flags[key].trim())) {
+        throw new Error("Usage: lestra-studio vrt import-baselines --from <dir> --config <file> --baselines <dir> [--dry-run] [--overwrite] [--json]");
+      }
+      const engine = await import("../packages/visual-engine/src/index.mjs");
+      const result = await engine.importLegacyBaselines({
+        fromDir: flags.from, configPath: flags.config, baselinesDir: flags.baselines,
+        dryRun: Boolean(flags["dry-run"]), overwrite: Boolean(flags.overwrite),
+      });
+      console.log(flags.json ? JSON.stringify(result, null, 2) :
+        `${result.dryRun ? "Dry run" : "Import"} · matched=${result.matchedCount} skipped=${result.skippedCount} unmatched=${result.unmatchedCount}${result.ambiguous?.length ? ` ambiguous=${result.ambiguous.length}` : ""}`);
+    } else if (subcmd === "test") {
       const projectId = flags.project;
       const configPath = flags.config;
       if (!projectId || !configPath) {
@@ -178,6 +202,7 @@ try {
       const resolvedConfig = path.resolve(String(configPath));
       const result = await engine.runVisualSuite({
         configPath: resolvedConfig,
+        agentAssessment: assessmentFlags(),
         baseUrl: typeof flags["base-url"] === "string" ? flags["base-url"] : null,
         productDir: proj.repoPath || path.dirname(resolvedConfig),
         baselinesDir: typeof flags.baselines === "string" ? flags.baselines : undefined,
@@ -196,6 +221,7 @@ try {
         bundleId: result.bundle.id,
         axis: result.bundle.run?.axis || (flags["cross-browser"] ? "cross_browser" : "baseline"),
         counts: result.counts,
+        diagnostics: result.diagnostics,
         outDir: result.outDir,
         urls: result.urls,
       };
@@ -203,8 +229,9 @@ try {
         console.log(JSON.stringify(payload, null, 2));
       } else {
         const c = result.counts || {};
+        const d = result.diagnostics || {};
         console.log(
-          `VRT ${projectId}/${payload.bundleId} (${payload.axis}) · total=${c.total ?? 0}, pending=${c.pending ?? 0}, unchanged=${c.unchanged ?? 0}, errors=${c.captureError ?? 0}`
+          `VRT ${projectId}/${payload.bundleId} (${payload.axis}) · total=${c.total ?? 0}, pending=${c.pending ?? 0}, unchanged=${c.unchanged ?? 0}, errors=${c.captureError ?? 0}${d.smartPassCount ? `, smartPass=${d.smartPassCount}` : ""}${d.suspectedNoiseCount ? `, noise=${d.suspectedNoiseCount}` : ""}`
         );
         if (result.urls?.local) console.log(`Local:  ${result.urls.local}`);
         if (result.urls?.public) console.log(`Public: ${result.urls.public}`);
@@ -273,7 +300,7 @@ try {
       }
     } else {
       throw new Error(
-        'Usage: lestra-studio vrt <test|promote|revert> (try: lestra-studio vrt test --project <id> --config <visual.config.json>)'
+        'Usage: lestra-studio vrt <test|promote|revert|import-baselines> (try: lestra-studio vrt test --project <id> --config <visual.config.json>)'
       );
     }
   } else if (cmd === "set-lifecycle") {
@@ -469,7 +496,7 @@ try {
       round: t.round || 1, unread: t.unread, staleDecision: t.staleDecision ?? null,
     }));
     const recordings = recordingFeedback(projectId, { status: "open" });
-    const payload = { project: projectId, feedbackRevision: feedbackRevision(projectId), openAnnotations: annotations, reels, bundles, texts, recordings };
+    const payload = { project: projectId, feedbackRevision: feedbackRevision(projectId), openAnnotations: annotations, reels, bundles, batchDecisions: bundles.flatMap(b => b.batchDecisions), texts, recordings };
     if (flags.json) {
       console.log(JSON.stringify(payload, null, 2));
     } else {
@@ -511,10 +538,11 @@ try {
     console.log(`lestra-studio CLI (from a checkout: node bin/studio.mjs <command>):
   lestra-studio list
   lestra-studio init-project --id <slug> --name "<name>" --repo <path>
-  lestra-studio import-bundle --project <id> --dir <bundle-dir> [--kind <design|regression|arena>] [--id <bundleId>] [--thread <id>] [--callback <url>] [--note "<what changed>"]
+  lestra-studio import-bundle --project <id> --dir <bundle-dir> [--kind <design|regression|arena>] [--id <bundleId>] [--thread <id>] [--callback <url>] [--note "<what changed>"] [--assessment "<summary>"] [--assessment-file <json>]
   ${journeyUsage}
   ${videoDiffUsage}
-  lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]
+  lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json] [--assessment "<summary>"] [--assessment-file <json>]
+  lestra-studio vrt import-baselines --from <dir> --config <file> --baselines <dir> [--dry-run] [--overwrite] [--json]
   lestra-studio vrt promote --project <id> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]
   lestra-studio vrt revert [--project <id>] --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]
   lestra-studio set-lifecycle --project <id> (--review <id> | --text <id>) --state <open|submitted|resolved>

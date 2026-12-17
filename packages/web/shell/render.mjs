@@ -8,6 +8,9 @@ import {
 } from "../core/context.mjs";
 import { applyDeepLinkToState, restoreProjectSession, saveSessionState } from "../core/deep-link.mjs";
 import { syncAutoMarkSeen } from "../core/seen.mjs";
+import {
+  exitUpdatesQueue, getUpdatesQueueSnapshot, reconcileUpdatesQueue, stepUpdatesQueue, totalUnreadCount,
+} from "../core/updates-queue.mjs";
 import { bindDesign } from "../modules/design/bind.mjs";
 import { flushActiveDesignAutoSave, syncPendingDesignDraftsToServer } from "../modules/design/decisions.mjs";
 import { renderDesign } from "../modules/design/view.mjs";
@@ -50,17 +53,72 @@ function unreadCountsForProject(p) {
   return { design, reels, texts, guide: 0, total };
 }
 
+function renderUpdatesQueueBar() {
+  const appEl = document.querySelector(".app");
+  const bar = document.getElementById("updatesQueueBar");
+  if (!bar) return;
+  const snap = ui.mode !== "hq" ? getUpdatesQueueSnapshot() : null;
+  const show = Boolean(snap?.active && snap.current);
+  appEl?.classList.toggle("in-updates-queue", show);
+  bar.hidden = !show;
+  if (!show) {
+    bar.innerHTML = "";
+    return;
+  }
+  const cur = snap.current;
+  const modeLabel = cur.mode === "design" ? tr("modeDesign") : cur.mode === "reels" ? tr("modeVideo") : tr("modeCopy");
+  const roundLabel = cur.round > 1 ? `r${cur.round}` : tr("newRoundBadge");
+  const remLabel = snap.unreadRemaining > 0
+    ? trCount("updatesRemaining", { count: snap.unreadRemaining })
+    : tr("allReadInQueue");
+  bar.innerHTML = `
+    <span class="uq-lead">
+      <span class="dot unread" aria-hidden="true"></span>
+      <span class="uq-label">${tr("updatesInbox")}</span>
+      <span class="uq-pos mono">${snap.index + 1}/${snap.total}</span>
+      <span class="uq-rem ${snap.unreadRemaining === 0 ? "done" : ""}">${esc(remLabel)}</span>
+    </span>
+    <span class="uq-sep" aria-hidden="true"></span>
+    <span class="uq-ctx">
+      <span class="uq-proj"><span class="sw" style="background:${esc(cur.accent)}"></span><span class="uq-proj-name">${esc(cur.projectName)}</span></span>
+      <span class="uq-mode">${esc(modeLabel)}</span>
+      <span class="uq-round mono">${esc(roundLabel)}</span>
+      ${cur.agentNote ? `<span class="uq-note" title="${esc(cur.agentNote)}">${esc(cur.agentNote)}</span>` : ""}
+    </span>
+    <span class="uq-acts">
+      <button type="button" class="uq-btn icon" id="btnUqPrev" data-tip="${tr("previousUpdate")}" data-kbd="←" aria-label="${tr("previousUpdate")}" ${snap.index <= 0 ? "disabled" : ""}>${ic("left")}</button>
+      <button type="button" class="uq-btn icon" id="btnUqNext" data-tip="${tr("nextUpdate")}" data-kbd="→" aria-label="${tr("nextUpdate")}" ${snap.index >= snap.total - 1 && snap.unreadRemaining === 0 ? "disabled" : ""}>${ic("right")}</button>
+      <button type="button" class="uq-btn" id="btnUqInbox">${tr("viewUpdatesList")}</button>
+      <button type="button" class="uq-btn icon" id="btnUqExit" title="${tr("exitUpdatesQueue")}" aria-label="${tr("exitUpdatesQueue")}">${ic("x")}</button>
+    </span>
+  `;
+  bar.querySelector("#btnUqPrev")?.addEventListener("click", () => stepUpdatesQueue(-1));
+  bar.querySelector("#btnUqNext")?.addEventListener("click", () => stepUpdatesQueue(1));
+  bar.querySelector("#btnUqInbox")?.addEventListener("click", () => switchMode("hq"));
+  bar.querySelector("#btnUqExit")?.addEventListener("click", () => {
+    exitUpdatesQueue();
+    renderAll();
+  });
+}
+
 export function renderChrome() {
+  reconcileUpdatesQueue(ui.state);
   const proj = currentProject();
   const isHq = ui.mode === "hq";
   document.querySelector(".app")?.classList.toggle("is-hq", isHq);
 
+  const allUnread = totalUnreadCount(ui.state);
   const btnHq = document.getElementById("btnHq");
   if (btnHq) {
-    btnHq.innerHTML = ic("grid");
+    btnHq.innerHTML = `${ic("grid")}${allUnread > 0 ? `<span class="hq-btn-dot" aria-hidden="true"></span>` : ""}`;
     btnHq.classList.toggle("on", isHq);
+    btnHq.classList.toggle("has-unread", allUnread > 0);
     btnHq.setAttribute("aria-pressed", String(isHq));
+    const hqTip = allUnread > 0 ? trCount("portfolioHqWithUpdates", { count: allUnread }) : tr("portfolioHq");
+    btnHq.dataset.tip = hqTip;
+    btnHq.setAttribute("aria-label", hqTip);
   }
+  renderUpdatesQueueBar();
   syncSysButtonIndicator();
 
   if (proj) {

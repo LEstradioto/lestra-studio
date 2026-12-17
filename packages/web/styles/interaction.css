@@ -87,6 +87,10 @@
   .tr-btn:hover { background: var(--hover); color: var(--ink); }
   .tr-btn.danger:hover { background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
   .hq-row:hover { background: var(--hover); }
+  .hq-upd-row:hover { background: var(--hover); }
+  .hq-upd-start:hover { filter: brightness(1.08); }
+  .hq-unread-pill.is-action:hover { background: color-mix(in srgb, var(--st-unread) 22%, transparent); border-color: color-mix(in srgb, var(--st-unread) 48%, transparent); }
+  .uq-btn:not(:disabled):hover { background: var(--hover); border-color: var(--line-2); color: var(--ink); }
   .hq-link:hover { background: var(--hover); color: var(--ink); }
   .hq-go:hover { border-color: var(--accent); color: var(--ink); }
   .hq-pop-item:hover { background: var(--hover); }

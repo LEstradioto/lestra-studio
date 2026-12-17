@@ -9,7 +9,7 @@ export const mediaUrl = (projId, rel) => {
   if (!projId || !clean) return "";
   return apiUrl(`/media/${encodeURIComponent(projId)}/${clean}`);
 };
-export const AUTO_PANIC_MS = 450;
+export const AUTO_PANIC_MS = 250;
 
 /* ───────── Shared mutable runtime ───────── */
 export const runtime = {
@@ -69,6 +69,21 @@ export function safeGet(key, fallback) {
 }
 export function safeSet(key, value) {
   try { localStorage.setItem(key, value); } catch {}
+}
+
+function numberPref(key, fallback, min, max) {
+  const value = Number(safeGet(key, ""));
+  return safeGet(key, "") !== "" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+/** Remember how the reviewer likes to look at comparisons, across items, reviews and reloads. */
+export function saveViewerPrefs() {
+  safeSet("ls_columns", ui.columnsPreferred ? "1" : "0");
+  safeSet("ls_overlay_opacity", String(ui.overlayOpacity));
+  safeSet("ls_diff_tolerance", String(ui.diffTolerance));
+  safeSet("ls_auto_panic_ms", String(ui.autoPanicMs));
+  safeSet("ls_auto_panic", ui.autoPanicWanted ? "1" : "0");
+  safeSet("ls_nerd_metrics", ui.nerdMetrics ? "1" : "0");
 }
 
 /* ───────── Rascunhos persistentes & recuperação de sessão (global) ───────── */
@@ -280,6 +295,7 @@ export const ui = {
   sysOpen: false,
   hqActiveIdx: 0,
   hqMenuCompanyId: "",
+  updatesQueue: null,
   reelSpeed: initialReelSpeed,
   guideOpen: { palette: false, terms: false },
   guideDocByProject: {},
@@ -307,17 +323,19 @@ export const ui = {
   textNoteCursor: -1,
   lens: safeGet("ls_lens", safeGet("ls_view", "panic")), // panic | slider | overlay | mosaic
   show: "after", // before | after (Modo Pânico)
-  overlayMode: "onion", // onion | difference | heatmap
-  overlayOpacity: 50,
-  overlayOpacityByMode: { onion: 50, heatmap: 100 },
-  overlayGain: 1,
+  overlayOpacity: numberPref("ls_overlay_opacity", 85, 0, 100),
+  diffTolerance: numberPref("ls_diff_tolerance", 0, 0, 40),
   mosaicMode: "pair", // pair | grid
-  autoPanicActive: false,
-  autoPanicMs: AUTO_PANIC_MS,
+  autoPanicWanted: safeGet("ls_auto_panic", "0") === "1", // reviewer intent, survives navigation and reload
+  autoPanicExplicit: false, // pressed in this session, so it may resume under reduced motion
+  autoPanicHold: false, // paused on the current item only
+  autoPanicActive: false, // flipping right now
+  autoPanicMs: numberPref("ls_auto_panic_ms", AUTO_PANIC_MS, 100, 1500),
+  nerdMetrics: safeGet("ls_nerd_metrics", "0") === "1",
   cut: 50,
   zoom: 1,
-  columns: false,
-  columnsPreferred: false,
+  columns: safeGet("ls_columns", "1") !== "0", // what this item shows; aligning bands turns it off temporarily
+  columnsPreferred: safeGet("ls_columns", "1") !== "0",
   longHintShown: false,
   longHintVisible: false,
   bands: false,

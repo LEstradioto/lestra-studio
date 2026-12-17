@@ -1,4 +1,4 @@
-import { toggleInstantNoAnim, ui } from "../../core/context.mjs";
+import { saveViewerPrefs, toggleInstantNoAnim, ui } from "../../core/context.mjs";
 import { saveSessionState } from "../../core/deep-link.mjs";
 import { renderAll } from "../../core/runtime.mjs";
 import { notifyRecContextChange } from "../../ui/recorder/telemetry.mjs";
@@ -21,15 +21,26 @@ export function setInteractiveFullscreen(open, { skipRender = false } = {}) {
   if (!skipRender) renderAll();
 }
 
+function setAutoPanicActive(active) {
+  if (ui.autoPanicActive === active) return;
+  ui.autoPanicActive = active;
+  document.dispatchEvent(new Event("studio-inspector-sync"));
+}
+
+/** Hold still on this item. The reviewer's Auto-Panic intent stays on and resumes at the next one. */
 export function stopAutoPanic() {
-  const insp = getInspector();
-  if (insp && typeof insp.stopAutoPanic === "function") {
-    insp.stopAutoPanic();
-  }
-  if (ui.autoPanicActive) {
-    ui.autoPanicActive = false;
-    document.dispatchEvent(new Event("studio-inspector-sync"));
-  }
+  ui.autoPanicHold = true;
+  getInspector()?.pauseAutoPanic?.();
+  setAutoPanicActive(false);
+}
+
+/** Turn Auto-Panic off until the reviewer asks for it again. */
+export function cancelAutoPanic() {
+  ui.autoPanicWanted = false;
+  ui.autoPanicHold = false;
+  saveViewerPrefs();
+  getInspector()?.stopAutoPanic?.();
+  setAutoPanicActive(false);
 }
 
 export function setDrawer(open, focusComment = false, { instant = false } = {}) {

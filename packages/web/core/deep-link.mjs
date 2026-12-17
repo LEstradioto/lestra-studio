@@ -1,4 +1,4 @@
-import { bucketOf, normalizeBucketFilter } from "./buckets.mjs";
+import { bucketOf, filterByBucket, normalizeBucketFilter } from "./buckets.mjs";
 import { textItemsForProject } from "../modules/texts/model.mjs";
 // Deep links and per-project session restore: URL <-> ui state
 import { queryLanguage } from "./i18n.mjs";
@@ -95,7 +95,8 @@ export function applyDeepLinkToState(dl) {
     const r = (proj.reels || []).find((x) => x.id === dl.reel);
     if (r) {
       ui.reelId = r.id;
-      if (bucketOf("reels", r, { proj }) === "out" && ui.bucketFilter.reels === "active") {
+      const visible = filterByBucket("reels", proj.reels || [], ui.bucketFilter.reels, { proj });
+      if (!visible.some((x) => x.id === r.id) || (bucketOf("reels", r, { proj }) === "out" && ui.bucketFilter.reels === "active")) {
         ui.bucketFilter.reels = "all";
       }
     }
@@ -105,7 +106,8 @@ export function applyDeepLinkToState(dl) {
     const hit = all.find((x) => x.key === dl.text || x.targetId === dl.text || x.key === `text:${dl.text}` || x.key === `reel:${dl.text}`);
     if (hit) {
       ui.textKey = hit.key;
-      if (bucketOf("texts", hit, { proj }) === "out" && ui.bucketFilter.texts === "active") {
+      const visible = filterByBucket("texts", all, ui.bucketFilter.texts, { proj });
+      if (!visible.some((x) => x.key === hit.key) || (bucketOf("texts", hit, { proj }) === "out" && ui.bucketFilter.texts === "active")) {
         ui.bucketFilter.texts = "all";
       }
     }

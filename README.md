@@ -87,6 +87,10 @@ node bin/studio.mjs vrt promote --project acme-demo --bundle site-review --basel
 node bin/studio.mjs vrt revert --project acme-demo --baselines baselines --rollback <rollback-id> --dry-run --json
 ```
 
+Regression reviews group items into **Changed / New / Errors / Unchanged**. Routes without a baseline start in New. Only a change to a previously captured item marks it Updated. The engine waits for async styles and fonts, tolerates small edge differences by default (`antiAliasTolerance: 0.12`), and reports SSIM and pHash similarity. Smart Pass flags likely matches for human review.
+
+To reuse earlier captures, preview `node bin/studio.mjs vrt import-baselines --from old --config visual.config.json --baselines baselines --dry-run --json`. Remove `--dry-run` to copy matches. Add `--assessment "Check the new navigation"` or `--assessment-file review.json` to `vrt test` or `import-bundle` to supply an `agentAssessment`. Read `batchDecisions` with `node bin/studio.mjs feedback --project acme-demo --json`.
+
 Compare Playwright E2E traces step by step and jump straight to the first divergent step:
 
 ```sh

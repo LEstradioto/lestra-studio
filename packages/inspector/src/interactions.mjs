@@ -21,6 +21,7 @@ export const withInteractions = Base => class InspectorInteractions extends Base
         this._measureRects();
         this._syncColumnLayout();
         this._syncBandFrameSize();
+        this._syncDiffLayer();
         this._schedulePaint();
         this._emit("eyeball-change", { state: this.getState(), reason: "image-loaded" });
       }
@@ -259,7 +260,7 @@ export const withInteractions = Base => class InspectorInteractions extends Base
       if (!this._dragMoved && this._state.lens === "panic" && pt) {
         if (!this.hasAttribute("data-recording")) {
           // Movement < 4px still counts as flip in Panic even when zoomed (Fable spec)
-          if (this._state.autoPanicActive) this.stopAutoPanic();
+          if (this._state.autoPanicActive) this.pauseAutoPanic();
           else this.flip();
         }
       } else {
@@ -278,7 +279,7 @@ export const withInteractions = Base => class InspectorInteractions extends Base
       } else if (!this._dragMoved) {
         if (this._state.lens === "panic") {
           if (!this.hasAttribute("data-recording")) {
-            if (this._state.autoPanicActive) this.stopAutoPanic();
+            if (this._state.autoPanicActive) this.pauseAutoPanic();
             else this.flip();
           }
         } else {

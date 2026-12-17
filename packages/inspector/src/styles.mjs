@@ -17,7 +17,7 @@ export const INSPECTOR_STYLES = /* css */ `
   --eb-accent: #c66b3d;
   --eb-ref: #f5a524;
   --eb-cand: #30d158;
-  --eb-diff: #e83e8c;
+  --eb-diff: #ff2e93;
   --eb-focus: #f5a524;
   --eb-radius: 10px;
   --eb-font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -90,8 +90,7 @@ button {
   --eb-ty: 0px;
   --eb-scale: 1;
   --eb-cut: 50%;
-  --eb-mix: 0.5;
-  --eb-gain: 1;
+  --eb-mix: 0.85;
 }
 
 .eb-stage {
@@ -220,6 +219,17 @@ button {
   z-index: 3;
   pointer-events: none;
   display: none;
+  overflow: hidden;
+  overflow: clip;
+  opacity: var(--eb-mix);
+}
+
+.eb-layer-diff > * {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
 }
 
 /* ── Lens: Panic (0ms hard cut via visibility, zero crossfade) ── */
@@ -334,16 +344,15 @@ button {
   opacity: 1;
 }
 
-/* ── Lens: Overlay (Onion / Difference / Heatmap) ── */
-.eb-root[data-lens="overlay"][data-overlay="onion"] .eb-layer-ref {
-  z-index: 1;
-  visibility: visible;
+/* ── Pink diff: the Overlay lens, and the periodic flash during Auto-Panic ── */
+.eb-root[data-lens="overlay"] .eb-layer-ref,
+.eb-root[data-auto-panic-flash="true"] .eb-layer-ref {
+  visibility: hidden;
 }
 
-.eb-root[data-lens="overlay"][data-overlay="onion"] .eb-layer-cand {
-  z-index: 2;
-  visibility: visible;
-  opacity: var(--eb-mix);
+.eb-root[data-lens="overlay"] .eb-layer-diff,
+.eb-root[data-auto-panic-flash="true"] .eb-layer-diff {
+  display: block;
 }
 
 .eb-pair-stack {
@@ -412,51 +421,6 @@ button {
     color-mix(in srgb, var(--eb-stage) 92%, var(--eb-diff) 8%) 0 6px,
     color-mix(in srgb, var(--eb-stage) 98%, transparent) 6px 12px
   );
-}
-
-.eb-root[data-lens="overlay"][data-overlay="difference"] .eb-pair-stack,
-.eb-root[data-lens="overlay"][data-overlay="difference"] .eb-col-track,
-.eb-root[data-lens="overlay"][data-overlay="difference"] .eb-band-slice {
-  isolation: isolate;
-  filter: brightness(var(--eb-gain)) sepia(1) saturate(9) hue-rotate(290deg) brightness(1.15);
-}
-
-.eb-root[data-lens="overlay"][data-overlay="difference"] .eb-layer-ref {
-  z-index: 1;
-  visibility: visible;
-}
-
-.eb-root[data-lens="overlay"][data-overlay="difference"] .eb-layer-cand {
-  z-index: 2;
-  visibility: visible;
-  mix-blend-mode: difference;
-}
-
-.eb-root[data-lens="overlay"][data-overlay="heatmap"] .eb-layer-ref {
-  visibility: hidden;
-}
-
-.eb-root[data-lens="overlay"][data-overlay="heatmap"] .eb-layer-cand {
-  z-index: 1;
-  visibility: visible;
-  opacity: 0.35;
-}
-
-.eb-root[data-lens="overlay"][data-overlay="heatmap"] .eb-layer-diff {
-  display: block;
-  background-color: var(--eb-diff);
-  opacity: var(--eb-mix);
-  mask-size: 100% 100%;
-  -webkit-mask-size: 100% 100%;
-  mask-repeat: no-repeat;
-  -webkit-mask-repeat: no-repeat;
-}
-
-.eb-root[data-lens="overlay"][data-overlay="heatmap"][data-diff-mode="blend"] .eb-layer-diff {
-  background-color: transparent;
-  background-size: 100% 100%;
-  background-repeat: no-repeat;
-  opacity: var(--eb-mix);
 }
 
 /* ── Long-Page Column Spread (crisp 1px hairline divider, zero 16px gaps) ── */

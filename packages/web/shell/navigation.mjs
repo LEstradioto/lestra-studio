@@ -7,6 +7,7 @@ import { t as tr } from "../core/i18n.mjs";
 import { MODES, announce, flushAllVisibleDrafts, normalizeMode, safeSet, toast, ui } from "../core/context.mjs";
 import { applyDeepLinkToState, restoreProjectSession, saveSessionState } from "../core/deep-link.mjs";
 import { cancelAutoMarkSeen } from "../core/seen.mjs";
+import { bindUpdatesQueueNavigator, exitUpdatesQueue } from "../core/updates-queue.mjs";
 import { flushActiveDesignAutoSave } from "../modules/design/decisions.mjs";
 import { closeFrameAnnotator } from "../modules/reels/frame-annotator.mjs";
 import { flushActiveReelNoteAutoSave, flushActiveVaTextNoteAutoSave } from "../modules/reels/live-note.mjs";
@@ -33,6 +34,7 @@ export function switchProject(nextProjId, { announceToast = false } = {}) {
   setMobileProjPop(false);
   setToolsOpen(false);
   setSysPop(false);
+  exitUpdatesQueue({ silent: true });
   ui.projectId = nextProj.id;
   if (ui.mode === "hq") {
     ui.mode = lastProjectMode || "design";
@@ -68,6 +70,7 @@ export function switchMode(nextRawMode) {
   setMobileProjPop(false);
   setToolsOpen(false);
   setSysPop(false);
+  exitUpdatesQueue({ silent: true });
   ui.hqMenuCompanyId = "";
   ui.mode = nextMode;
   if (nextMode !== "hq") lastProjectMode = nextMode;
@@ -83,8 +86,9 @@ export function switchMode(nextRawMode) {
   return true;
 }
 
-export function navigateDeepLink(dl) {
+export function navigateDeepLink(dl, { keepUpdatesQueue = false } = {}) {
   if (!dl?.hasAny) return false;
+  if (!keepUpdatesQueue) exitUpdatesQueue({ silent: true });
   cancelAutoMarkSeen();
   closeFrameAnnotator({ skipPendingFlush: true });
   flushActiveDesignAutoSave();
@@ -105,3 +109,5 @@ export function navigateDeepLink(dl) {
   }
   return ok;
 }
+
+bindUpdatesQueueNavigator((dl) => navigateDeepLink(dl, { keepUpdatesQueue: true }));

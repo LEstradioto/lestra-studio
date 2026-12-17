@@ -23,7 +23,8 @@ export function progressBarHtml(bCounts) {
   const approved = bCounts?.done || 0;
   const needsChanges = bCounts?.warn || 0;
   const rejected = bCounts?.out || 0;
-  const pending = bCounts?.todo || 0;
+  const pending = (bCounts?.todo || 0) + (bCounts?.new_baseline || 0);
+  const errors = bCounts?.error || 0;
   const unchanged = bCounts?.unchanged || 0;
   const labelParts = [
     tr("approvedCount", { approved }),
@@ -31,6 +32,7 @@ export function progressBarHtml(bCounts) {
     tr("rejectedCount", { rejected }),
     tr("pendingCount", { pending }),
   ];
+  if (errors > 0) labelParts.push(trCount("batchErrorsTitle", { count: errors }));
   if (unchanged > 0) labelParts.push(tr("unchangedCount", { unchanged }));
   const label = labelParts.join(" · ");
   const segs = [
@@ -38,6 +40,7 @@ export function progressBarHtml(bCounts) {
     needsChanges > 0 ? `<span class="prog-seg warn" style="flex:${needsChanges} 1 0%"></span>` : "",
     rejected > 0 ? `<span class="prog-seg out" style="flex:${rejected} 1 0%"></span>` : "",
     pending > 0 ? `<span class="prog-seg todo" style="flex:${pending} 1 0%"></span>` : "",
+    errors > 0 ? `<span class="prog-seg error" style="flex:${errors} 1 0%"></span>` : "",
     unchanged > 0 ? `<span class="prog-seg unchanged" style="flex:${unchanged} 1 0%"></span>` : "",
   ].filter(Boolean).join("");
   return `<div class="progress" id="designProgress" role="img" aria-label="${esc(label)}" title="${esc(label)}">${segs}</div>`;
@@ -56,7 +59,7 @@ export function stackIndicatorHtml(proj, bundle) {
         ? "active"
         : bc.warn > 0
           ? "warn"
-          : (bc.todo === 0 && bc.total > 0 ? "done" : "");
+          : (bc.open === 0 && bc.total > 0 ? "done" : "");
       return `<span class="rev-pip ${cls}" aria-hidden="true"></span>`;
     }).join("");
     return `<span class="rev-stack-pips" title="${esc(tip)}" aria-label="${esc(tip)}">${pips}</span>`;
@@ -184,7 +187,7 @@ export function evalSignalHtml(m, showInteractive = false) {
     const parts = [
       m.item.id,
       viewedLbl,
-      !showInteractive ? (sig.evaluating ? "avaliando…" : sig.monoText) : "",
+      !showInteractive ? (sig.evaluating ? tr("evaluating") : sig.monoText) : "",
     ].filter(Boolean);
     if (!journeyHtml) {
       return `<span id="evalSignalWrap" class="hud-meta-quiet" data-alerts="0">${esc(parts.join(" · "))}</span>`;
@@ -211,9 +214,6 @@ export function modifierWordsHtml(m) {
   const words = [];
   if (ui.longHintVisible && !ui.columns) {
     words.push(`<button type="button" class="mod-word hint" data-mod="columns-on" title="${tr("enableColumnsL")}">${tr("longPageL")}</button>`);
-  }
-  if (ui.columns) {
-    words.push(`<button type="button" class="mod-word" data-mod="columns" title="${tr("disableColumnsL")}">${tr("columns")}</button>`);
   }
   const { bands } = itemEvalData(m.item);
   if (ui.bands && bands?.bands?.length) {
@@ -334,35 +334,37 @@ export function variantRailHtml(m) {
   </div>`;
 }
 
+export const overlayParamText = (param) => (param === "overlayOpacity" ? `${Math.round(ui.overlayOpacity)}%` : String(ui.diffTolerance));
+
 export function lensParamStripHtml(m) {
-  const hasMask = Boolean(m?.diff);
-  if (ui.lens === "panic" && ui.autoPanicActive) {
+  // A single image has nothing to cut, blend or flip, whatever lens is remembered.
+  const lens = m?.hasPair || ui.lens === "mosaic" ? ui.lens : "";
+  if (lens === "panic" && ui.autoPanicActive) {
     return `<div class="lens-strip" id="lensStrip" role="group" aria-label="${tr("autoFlipSpeed")}">
       <button type="button" class="ls-btn" data-param="-1" aria-label="${tr("faster")}">◂</button>
       <span class="ls-val" id="lensParamVal">${ui.autoPanicMs}ms</span>
       <button type="button" class="ls-btn" data-param="1" aria-label="${tr("slower")}">▸</button>
     </div>`;
   }
-  if (ui.lens === "slider") {
+  if (lens === "slider") {
     return `<div class="lens-strip" id="lensStrip" role="group" aria-label="${tr("cutPosition")}">
       <button type="button" class="ls-btn" data-param="-1" aria-label="${tr("moveCutLeft")}">◂</button>
       <span class="ls-val" id="lensParamVal">${Math.round(ui.cut)}%</span>
       <button type="button" class="ls-btn" data-param="1" aria-label="${tr("moveCutRight")}">▸</button>
     </div>`;
   }
-  if (ui.lens === "overlay") {
-    const valText = ui.overlayMode === "difference" ? `${ui.overlayGain.toFixed(ui.overlayGain % 1 ? 1 : 0)}×` : `${Math.round(ui.overlayOpacity)}%`;
-    return `<div class="lens-strip" id="lensStrip" role="group" aria-label="${tr("overlaySettings")}">
-      <button type="button" class="ls-btn ${ui.overlayMode === "onion" ? "on" : ""}" data-ov="onion" aria-checked="${ui.overlayMode === "onion"}" role="radio">${tr("blend")}</button>
-      <button type="button" class="ls-btn ${ui.overlayMode === "difference" ? "on" : ""}" data-ov="difference" aria-checked="${ui.overlayMode === "difference"}" role="radio">${tr("difference")}</button>
-      <button type="button" class="ls-btn ${ui.overlayMode === "heatmap" ? "on" : ""}" data-ov="heatmap" aria-checked="${ui.overlayMode === "heatmap"}" role="radio" ${hasMask ? "" : `title="${tr("noPrecomputedMaskInThisBundle")}"`}>${tr("map")}</button>
-      <span class="ls-sep"></span>
-      <button type="button" class="ls-btn" data-param="-1" aria-label="${tr("decreaseValue")}">◂</button>
-      <span class="ls-val" id="lensParamVal">${valText}</span>
-      <button type="button" class="ls-btn" data-param="1" aria-label="${tr("increaseValue")}">▸</button>
+  if (lens === "overlay") {
+    const range = (param, label, max, tip) => `<label class="ls-range" title="${tip}">
+      <span>${label}</span>
+      <input type="range" data-overlay-param="${param}" min="0" max="${max}" step="1" value="${ui[param]}">
+      <output class="ls-val">${overlayParamText(param)}</output>
+    </label>`;
+    return `<div class="lens-strip ls-overlay" id="lensStrip" role="group" aria-label="${tr("overlaySettings")}">
+      ${range("overlayOpacity", tr("opacity"), 100, tr("opacityHint"))}
+      ${range("diffTolerance", tr("tolerance"), 40, tr("toleranceHint"))}
     </div>`;
   }
-  if (ui.lens === "mosaic" && (m?.item?.variants?.length || 0) > 1) {
+  if (lens === "mosaic" && (m?.item?.variants?.length || 0) > 1) {
     const arena = itemArenaState(m.bundle, m.item);
     const blind = Boolean(arena?.blind);
     const elimCount = arena?.eliminated?.size || 0;

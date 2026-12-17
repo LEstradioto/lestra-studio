@@ -7,6 +7,11 @@ import { listRecordings } from "./recordings.mjs";
 import { listReels } from "./reels.mjs";
 import { listTexts } from "./texts.mjs";
 import { listBundles } from "./bundles.mjs";
+import { readBatchHistory } from "./bundles-reader.mjs";
+
+export function batchDecisions(bundle) {
+  return readBatchHistory(bundle.dir).map(entry => ({ ...entry, bundleId: bundle.id }));
+}
 
 // Store a high-water mark so deleting or archiving the newest note cannot rewind a watcher.
 export function feedbackRevision(projectId, rootDir = PROJECTS_DIR, queue, allRecordings) {

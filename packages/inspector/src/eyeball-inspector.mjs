@@ -2,7 +2,7 @@
  * <eyeball-inspector> · 120fps Visual Review Web Component
  *
  * Persistent Shadow DOM layers, rAF-coalesced GPU transforms, off-thread img.decode() preloading,
- * 4 lenses (Panic, Slider, Overlay [onion/difference/heatmap], Mosaic), Multi-variant + Anchor pinning,
+ * 4 lenses (Panic, Slider, Overlay pink diff, Mosaic), Multi-variant + Anchor pinning,
  * Long-Page Column Spread, Cut-and-Anchor Band Alignment markers, Synchronized Zoom/Pan & Loupe,
  * iPad Safari touch disambiguation, and 3 shells (studio | standalone | minimal).
  */
@@ -10,21 +10,21 @@
 import { createCamera, clamp } from "./camera.mjs";
 import { withLayout } from "./layout.mjs";
 import { withInteractions } from "./interactions.mjs";
+import { withAutoPanic } from "./auto-panic.mjs";
+import { createDiffRenderer } from "./diff-canvas.mjs";
 import {
   AUTO_PANIC_DEFAULT_MS,
   AUTO_PANIC_MIN_MS,
   AUTO_PANIC_MAX_MS,
-  getAutoPanicPolicy,
+  AUTO_PANIC_DIFF_EVERY_MS,
+  AUTO_PANIC_DIFF_DURATION_MS,
 } from "./shortcuts.mjs";
 
 const BaseHTMLElement = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
 
 const PRELOAD_CACHE_MAX = 10;
 const IDLE_HIDE_MS = 2500;
-
-function isReducedMotion() {
-  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-}
+const DIFF_TOLERANCE_MAX = 40;
 
 function isCoarsePointer() {
   return typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
@@ -42,7 +42,7 @@ function drawImageContained(c2d, img, cw, ch) {
   return box;
 }
 
-export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElement)) {
+export class EyeballInspector extends withAutoPanic(withInteractions(withLayout(BaseHTMLElement))) {
   static get observedAttributes() {
     return ["src", "chrome", "lens", "readonly", "lang"];
   }
@@ -69,7 +69,9 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     // Auto-Panic timers
     this._autoPanicTimer = null;
     this._autoPanicDeadlineTimer = null;
-    this._autoPanicCycles = 0;
+    this._autoPanicFlashAt = 0;
+    this._diffWarmupTimer = null;
+    this._diffRenderer = createDiffRenderer();
 
     // Pointer / Touch disambiguation state
     this._pointers = new Map();
@@ -85,20 +87,24 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     // Current item & inspector state
     this._item = null;
     this._columnLayout = null;
-    this._overlayOpacityByMode = { onion: 50, heatmap: 100 };
     this._state = {
       lens: "panic", // panic | slider | overlay | mosaic
       show: "after", // before | after
-      overlayMode: "onion", // onion | difference | heatmap
-      overlayOpacity: 50, // 0..100
-      overlayGain: 1, // 1..8 (difference mode)
+      overlayMode: "diff", // the pink diff is the only overlay
+      overlayOpacity: 85, // 0..100
+      diffTolerance: 0, // 0..40, channel delta ignored by the pink diff
       cut: 50, // 0..100
       mosaicMode: "pair", // pair | grid
       columns: false,
       bands: false,
       pinMode: false,
-      autoPanicActive: false,
+      autoPanicWanted: false, // reviewer intent, kept across items
+      autoPanicExplicit: false, // started by hand in this session (reduced motion never resumes otherwise)
+      autoPanicActive: false, // timer running on this item
       autoPanicMs: AUTO_PANIC_DEFAULT_MS,
+      autoPanicDiffEveryMs: AUTO_PANIC_DIFF_EVERY_MS,
+      autoPanicDiffDurationMs: AUTO_PANIC_DIFF_DURATION_MS,
+      autoPanicDiffFlash: false,
       peeking: false,
       zoom: 1,
       anchorId: "before", // "before" | variant.id
@@ -109,7 +115,8 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
 
     // Bound global listeners
     this._onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") this.stopAutoPanic();
+      this._syncAutoPanicIntent();
+      this._syncDomState();
     };
     this._onHostKeyDown = (ev) => this._handleEmbeddedKeyDown(ev);
     this._onHostKeyUp = (ev) => this._handleEmbeddedKeyUp(ev);
@@ -167,6 +174,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
         this._measureRects();
         this._syncColumnLayout();
         this._syncBandFrameSize();
+        this._syncDiffLayer();
         this._schedulePaint();
       });
       this._resizeObserver.observe(this._els.stage);
@@ -181,7 +189,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
 
   _detachRuntime() {
     this._runtimeAttached = false;
-    this.stopAutoPanic();
+    this._haltAutoPanic();
     this._clearPeek();
     if (this._rafId) {
       cancelAnimationFrame(this._rafId);
@@ -218,6 +226,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     if (this._initialized) {
       this._measureRects();
       this._syncColumnLayout();
+      this._syncAutoPanicIntent();
       this._schedulePaint();
       return;
     }
@@ -349,7 +358,6 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     s.setProperty("--eb-scale", `${cam.scale.toFixed(4)}`);
     s.setProperty("--eb-cut", `${this._state.cut.toFixed(2)}%`);
     s.setProperty("--eb-mix", `${(this._state.overlayOpacity / 100).toFixed(3)}`);
-    s.setProperty("--eb-gain", `${this._state.overlayGain.toFixed(2)}`);
 
     root.dataset.zoomed = cam.scale > 1.01 ? "true" : "false";
     this._state.zoom = Number(cam.scale.toFixed(2));
@@ -367,34 +375,19 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
 
   _applyStatePatch(partial = {}, reason = "state") {
     const prevLens = this._state.lens;
-    const prevOverlayMode = this._state.overlayMode;
-    const prevAutoPanicMs = this._state.autoPanicMs;
     Object.assign(this._state, partial);
+    this._state.overlayMode = "diff";
     if (partial.columns === true) this._state.bands = false;
     else if (partial.bands === true) this._state.columns = false;
     if (partial.cut !== undefined) this._state.cut = clamp(partial.cut, 0, 100);
-    if (partial.overlayMode && partial.overlayMode !== prevOverlayMode && partial.overlayOpacity === undefined) {
-      const modeDefault = this._overlayOpacityByMode?.[partial.overlayMode];
-      if (modeDefault !== undefined) this._state.overlayOpacity = modeDefault;
+    if (partial.overlayOpacity !== undefined) this._state.overlayOpacity = clamp(partial.overlayOpacity, 0, 100);
+    if (partial.diffTolerance !== undefined) this._state.diffTolerance = Math.round(clamp(partial.diffTolerance, 0, DIFF_TOLERANCE_MAX));
+    if (partial.autoPanicMs !== undefined) this._state.autoPanicMs = clamp(partial.autoPanicMs, AUTO_PANIC_MIN_MS, AUTO_PANIC_MAX_MS);
+    // Choosing another lens ends Auto-Panic; a host-driven lens only idles it.
+    if (partial.lens && partial.lens !== prevLens && partial.lens !== "panic" && reason !== "host-sync") {
+      this._state.autoPanicWanted = false;
     }
-    if (partial.overlayOpacity !== undefined) {
-      this._state.overlayOpacity = clamp(partial.overlayOpacity, 0, 100);
-      if (reason !== "host-sync" && (this._state.overlayMode === "onion" || this._state.overlayMode === "heatmap")) {
-        this._overlayOpacityByMode[this._state.overlayMode] = this._state.overlayOpacity;
-      }
-    }
-    if (partial.overlayGain !== undefined) this._state.overlayGain = clamp(partial.overlayGain, 1, 8);
-    if (partial.autoPanicMs !== undefined) {
-      const nextMs = clamp(partial.autoPanicMs, AUTO_PANIC_MIN_MS, AUTO_PANIC_MAX_MS);
-      this._state.autoPanicMs = nextMs;
-      if (this._state.autoPanicActive && nextMs !== prevAutoPanicMs) {
-        this.stopAutoPanic({ silent: true });
-        this.startAutoPanic({ explicit: true, silent: true });
-      }
-    }
-    if (partial.lens && partial.lens !== prevLens && partial.lens !== "panic") {
-      this.stopAutoPanic({ silent: true });
-    }
+    this._syncAutoPanicIntent();
   }
 
   setItem(item, { resetCamera = true, state = null } = {}) {
@@ -413,7 +406,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
         height: item?.dimensions?.after?.h || item?.dimensions?.after?.height || item?.dimensions?.before?.h || item?.dimensions?.before?.height || 0,
       };
       this._lastBandKey = "";
-      this.stopAutoPanic();
+      this._haltAutoPanic();
       this._state.show = state?.show ?? "after";
       this._state.evalHighlightBbox = null;
       this._state.anchorId = state?.anchorId || item?.anchorId || (item?.beforeUrl ? "before" : item?.previousRoundUrl ? "__prev_round__" : "before");
@@ -431,6 +424,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
       if (item.anchorId) this._state.anchorId = item.anchorId;
       if (item.selectedVariant && !this._state.candidateId) this._state.candidateId = item.selectedVariant;
     }
+    this._syncAutoPanicIntent();
 
     this._syncDomState();
     this._measureRects();
@@ -446,7 +440,6 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
 
   setLens(lens) {
     if (!["panic", "slider", "overlay", "mosaic"].includes(lens)) return;
-    if (lens !== "panic") this.stopAutoPanic({ silent: true });
     this.setState({ lens }, "lens");
     this._announce(this._t("lens", { lens: this._lensName(lens) }));
   }
@@ -457,7 +450,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
    * inside the canvas, or null while no image has loaded.
    */
   renderToCanvas(c2d, width, height) {
-    const { lens, show, cut, overlayMode, overlayOpacity } = this._state;
+    const { lens, show, cut, overlayOpacity, autoPanicDiffFlash } = this._state;
     const ref = this._els?.imgRef;
     const cand = this._els?.imgCand;
     const refOk = isImageReady(ref);
@@ -495,13 +488,22 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
       c2d.restore();
       return box;
     }
-    if (lens === "overlay" && refOk && candOk) {
-      const box = drawImageContained(c2d, ref, width, height);
-      c2d.save();
-      if (overlayMode === "difference") c2d.globalCompositeOperation = "difference";
-      else c2d.globalAlpha = clamp(Number(overlayOpacity ?? 50) / 100, 0, 1);
-      drawImageContained(c2d, cand, width, height);
-      c2d.restore();
+    if ((lens === "overlay" || autoPanicDiffFlash) && refOk && candOk) {
+      const box = drawImageContained(c2d, cand, width, height);
+      const { img, canvas } = this._diffLayers[0];
+      const mask = !img.hidden && isImageReady(img);
+      const source = mask ? img : canvas.hidden ? null : canvas;
+      if (source) {
+        c2d.save();
+        c2d.beginPath();
+        c2d.rect(box.x, box.y, box.w, box.h);
+        c2d.clip();
+        c2d.globalAlpha = overlayOpacity / 100;
+        const w = mask ? box.w * img.naturalWidth / cand.naturalWidth : box.w;
+        const h = mask ? box.h * img.naturalHeight / cand.naturalHeight : box.h;
+        c2d.drawImage(source, box.x, box.y, w, h);
+        c2d.restore();
+      }
       return box;
     }
     const showingBefore = lens === "panic" && show === "before";
@@ -604,72 +606,8 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     this._peekTimer = null;
   }
 
-  startAutoPanic({ explicit = true, silent = false } = {}) {
-    if (!this._resolveMediaPair().hasPair) return false;
-    const policy = getAutoPanicPolicy({
-      requestedMs: this._state.autoPanicMs,
-      reducedMotion: isReducedMotion(),
-      explicit,
-    });
-    if (!policy.allowed) return false;
-
-    this.stopAutoPanic({ silent: true });
-    if (this._state.lens !== "panic") {
-      this._state.lens = "panic";
-    }
-    this._state.autoPanicActive = true;
-    this._state.autoPanicMs = policy.intervalMs;
-    this._autoPanicCycles = 0;
-
-    this._autoPanicTimer = setInterval(() => {
-      this._autoPanicCycles += 1;
-      this._state.show = this._state.show === "after" ? "before" : "after";
-      this._syncDomState();
-      this._emit("eyeball-change", { state: this.getState(), reason: "auto-panic-tick" });
-      if (this._autoPanicCycles >= policy.maxCycles) {
-        this.stopAutoPanic();
-      }
-    }, policy.intervalMs);
-
-    this._autoPanicDeadlineTimer = setTimeout(() => {
-      this.stopAutoPanic();
-    }, policy.maxDurationMs);
-
-    this._syncDomState();
-    if (!silent) {
-      this._emit("eyeball-change", { state: this.getState(), reason: "auto-panic-start" });
-    }
-    return true;
-  }
-
-  stopAutoPanic({ silent = false } = {}) {
-    if (!this._autoPanicTimer && !this._state.autoPanicActive) return;
-    clearInterval(this._autoPanicTimer);
-    clearTimeout(this._autoPanicDeadlineTimer);
-    this._autoPanicTimer = null;
-    this._autoPanicDeadlineTimer = null;
-    this._state.autoPanicActive = false;
-    this._syncDomState();
-    if (!silent) {
-      this._emit("eyeball-change", { state: this.getState(), reason: "auto-panic-stop" });
-      this._announce(this._t("autoFlipStopped"));
-    }
-  }
-
   cycleOverlay() {
-    if (this._state.lens !== "overlay") {
-      this.setLens("overlay");
-      return;
-    }
-    const hasDiffMask = Boolean(this._resolveMediaPair().diffUrl);
-    const order = hasDiffMask ? ["onion", "difference", "heatmap"] : ["onion", "difference"];
-    const next = order[(order.indexOf(this._state.overlayMode) + 1) % order.length];
-    const nextOpacity = this._overlayOpacityByMode?.[next];
-    this.setState(
-      nextOpacity !== undefined ? { overlayMode: next, overlayOpacity: nextOpacity } : { overlayMode: next },
-      "overlay-mode"
-    );
-    this._announce(this._t("overlay", { next: this._t(next) }));
+    this.setLens(this._state.lens === "overlay" ? "panic" : "overlay");
   }
 
   cycleMosaic() {
@@ -765,11 +703,7 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
     } else if (this._state.lens === "slider") {
       this.setState({ cut: clamp(this._state.cut + dir * 2 * mult, 0, 100) }, "param");
     } else if (this._state.lens === "overlay") {
-      if (this._state.overlayMode === "difference") {
-        this.setState({ overlayGain: clamp(this._state.overlayGain + dir * 0.5 * mult, 1, 8) }, "param");
-      } else {
-        this.setState({ overlayOpacity: clamp(this._state.overlayOpacity + dir * 5 * mult, 0, 100) }, "param");
-      }
+      this.setState({ overlayOpacity: this._state.overlayOpacity + dir * 5 * mult }, "param");
     }
   }
 
@@ -859,6 +793,10 @@ export class EyeballInspector extends withInteractions(withLayout(BaseHTMLElemen
         this._drainPreloadQueue(false);
       }
     }
+  }
+
+  _pairLoaded() {
+    return isImageReady(this._els?.imgRef) && isImageReady(this._els?.imgCand);
   }
 
   focusStage() {

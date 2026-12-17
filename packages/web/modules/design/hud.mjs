@@ -1,7 +1,7 @@
 import { itemScopeKey } from "./arena-state.mjs";
 import { renderAll } from "../../core/runtime.mjs";
 import { syncInspectorFromModel } from "./stage.mjs";
-import { setDrawer, setInteractiveFullscreen, stopAutoPanic, setGroupMembersOpen, getInspector } from "./controls.mjs";
+import { cancelAutoPanic, setDrawer, setInteractiveFullscreen, stopAutoPanic, setGroupMembersOpen, getInspector } from "./controls.mjs";
 import { t as tr } from "../../core/i18n.mjs";
 // HUD state: in-place HUD sync, lens/A-B/panic/fullscreen toggles, drawer and popover switches, HUD bindings.
 /* ── Live HUD Sync (zero re-render on flip/lens/cut/zoom/variant; preserves focus) ── */
@@ -12,12 +12,14 @@ import { notifyRecContextChange } from "../../ui/recorder/telemetry.mjs";
 import { unreadHudPillHtml } from "../../ui/review-cards.mjs";
 import { markArenaExplicitLens, toggleArenaBlind, toggleArenaHideEliminated } from "./arena.mjs";
 import { decideNone } from "./decisions.mjs";
+import { syncBatchBar } from "./batch.mjs";
 import { syncGroupActionBar } from "./group.mjs";
+import { syncNerdMetrics } from "./metrics.mjs";
 import { PREV_ROUND_SLOT, activeAnchorId, allQueueItems, designModel, isInvalidCapture, prevRoundLabelFor } from "./model.mjs";
 import { cycleVariantLocal, pinAnchor, selectLocalVariant } from "./navigation.mjs";
 import {
   decisionPillHtml, drawerVariantsHtml, evalSignalHtml, hudAbZoneHtml, lensParamStripHtml, modifierWordsHtml,
-  progressBarHtml, variantRailHtml,
+  overlayParamText, progressBarHtml, variantRailHtml,
 } from "./templates.mjs";
 
 export function bindEvalInteraction(m) {
@@ -61,6 +63,36 @@ function replaceIfChanged(id, nextHtml, onReplaced) {
     el.replaceWith(tmp.firstElementChild);
     onReplaced?.();
   }
+}
+
+/** The overlay sliders are updated in place: replacing them would cancel the drag that changed them. */
+function syncLensStrip(m) {
+  const strip = document.getElementById("lensStrip");
+  if (ui.lens !== "overlay" || !m.hasPair || !strip?.classList.contains("ls-overlay")) {
+    replaceIfChanged("lensStrip", lensParamStripHtml(m), bindLensStrip);
+    return;
+  }
+  strip.querySelectorAll("[data-overlay-param]").forEach((input) => {
+    const value = ui[input.dataset.overlayParam];
+    if (Number(input.value) !== value) input.value = String(value);
+    input.nextElementSibling.textContent = overlayParamText(input.dataset.overlayParam);
+  });
+}
+
+/** After a lens parameter moves, only its own strip is stale. */
+export function syncLensParam() {
+  const proj = currentProject();
+  if (proj && ui.mode === "design") syncLensStrip(designModel(proj));
+}
+
+/** Auto-Panic ticks several times a second, so it only refreshes which side is showing. */
+export function syncShownSide() {
+  const proj = currentProject();
+  if (!proj || ui.mode !== "design") return;
+  const m = designModel(proj);
+  if (!m.item) return;
+  replaceIfChanged("hudAbZone", hudAbZoneHtml(m), bindTopAbZone);
+  replaceIfChanged("variantRail", variantRailHtml(m), bindVariantChips);
 }
 
 export function syncDesignHud() {
@@ -146,9 +178,11 @@ export function syncDesignHud() {
     });
   }
 
-  replaceIfChanged("lensStrip", lensParamStripHtml(m), bindLensStrip);
+  syncLensStrip(m);
   replaceIfChanged("variantRail", variantRailHtml(m), bindVariantChips);
   syncGroupActionBar();
+  syncBatchBar(m, proj);
+  syncNerdMetrics(m.item);
 
   const ap = document.getElementById("btnAutoPanic");
   if (ap) {
@@ -189,6 +223,7 @@ export function syncDesignHud() {
 export function setLens(nextLens) {
   if (!["panic", "slider", "overlay", "mosaic"].includes(nextLens)) return;
   markArenaExplicitLens();
+  if (nextLens !== "panic") cancelAutoPanic();
   const wasInteractive = ui.interactive;
   ui.interactive = false;
   ui.lens = nextLens;
@@ -214,21 +249,30 @@ export function toggleInteractivePreview(forceVal) {
   }
   if (!m.hasImage) return;
   ui.interactive = forceVal !== undefined ? Boolean(forceVal) : !ui.interactive;
+  if (ui.interactive) cancelAutoPanic();
   if (!ui.interactive && ui.interactiveFullscreen) {
     setInteractiveFullscreen(false, { skipRender: true });
   }
   renderAll();
 }
 
+/** The inspector reports the start back through "auto-panic-start", which stores the intent. */
 export function startAutoPanic(explicit = true) {
-  const insp = getInspector();
-  if (insp && typeof insp.startAutoPanic === "function") {
-    const started = insp.startAutoPanic({ explicit });
-    if (started) {
-      ui.autoPanicActive = true;
-      syncDesignHud();
-    }
-  }
+  getInspector()?.startAutoPanic?.({ explicit });
+}
+
+export function toggleAutoPanic() {
+  const proj = currentProject();
+  // On a single image the timer is idle but the intent may still be on, so P has to be able to clear it.
+  const idling = ui.autoPanicWanted && !(proj && designModel(proj).hasPair);
+  if (ui.autoPanicActive || idling) cancelAutoPanic();
+  else startAutoPanic(true);
+}
+
+export function toggleColumns(on = !ui.columns) {
+  ui.columns = on;
+  ui.longHintVisible = false;
+  getInspector()?.setState?.({ columns: on }, "columns");
 }
 
 export function setPkg(open) {
@@ -289,13 +333,7 @@ export function bindModifierWords() {
     btn.onclick = () => {
       const kind = btn.dataset.mod;
       if (kind === "columns-on") {
-        ui.columns = true;
-        ui.columnsPreferred = true;
-        ui.longHintVisible = false;
-        getInspector()?.setState?.({ columns: true }, "columns");
-      } else if (kind === "columns") {
-        ui.columns = false;
-        getInspector()?.setState?.({ columns: false }, "columns");
+        toggleColumns(true);
       } else if (kind === "bands") {
         ui.bands = false;
         getInspector()?.setState?.({ bands: false }, "bands");
@@ -313,17 +351,16 @@ export function bindLensStrip() {
   strip.querySelectorAll("[data-param]").forEach((b) => {
     b.onclick = (e) => getInspector()?.adjustParam?.(Number(b.dataset.param), e.shiftKey ? 5 : 1);
   });
-  strip.querySelectorAll("[data-ov]").forEach((b) => {
-    b.onclick = () => {
-      const nextMode = b.dataset.ov;
-      ui.overlayMode = nextMode;
-      const nextOpacity = (nextMode === "heatmap" || nextMode === "onion")
-        ? (ui.overlayOpacityByMode?.[nextMode] ?? (nextMode === "heatmap" ? 100 : 50))
-        : ui.overlayOpacity;
-      ui.overlayOpacity = nextOpacity;
-      getInspector()?.setState?.({ overlayMode: nextMode, overlayOpacity: nextOpacity }, "overlay-mode");
-      syncDesignHud();
+  strip.querySelectorAll("[data-overlay-param]").forEach((input) => {
+    let frame = 0;
+    input.oninput = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        getInspector()?.setState?.({ [input.dataset.overlayParam]: Number(input.value) }, "param");
+      });
     };
+    // Give the keyboard back to the review after a mouse drag.
+    input.onpointerup = () => input.blur();
   });
   strip.querySelectorAll("[data-mosaic]").forEach((b) => {
     b.onclick = () => {

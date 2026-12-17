@@ -8,14 +8,14 @@ import {
   KINDS, VALID_LIFECYCLE_STATES, ARCHIVE_DIR_NAME, OPEN_DECISIONS_FILE, LIFECYCLE_FILE,
   ROUNDS_FILE, PREVIOUS_IMAGES, CURRENT_IMAGES, ROUND_FILES, roundFields, localAsset,
   sha256, bundleKind, SNAPSHOT_SUFFIXES, snapshotPaths, itemHash, readRounds, bundleItems,
-  bundleItemId, readBundleLifecycle, bundlesRoot, withBundleLock
+  bundleItemId, readBundleLifecycle, bundlesRoot, withBundleLock, mergeAgentAssessment
 } from "./bundles-schema.mjs";
 import { legacyDecisionsFile, legacyDecisionsPath, readBundleDecisions, writeBundleDecisions } from "./bundles-sidecar.mjs";
 import { listBundles, loadBundle } from "./bundles-reader.mjs";
 
 export { roundFields, isUnread, seenFields, localAsset, SNAPSHOT_SUFFIXES, snapshotPaths } from "./bundles-schema.mjs";
-export { readBundleDecisions } from "./bundles-sidecar.mjs";
-export { setBundleItemSeen, saveBundleDecision, saveBundleGroupDecision } from "./bundles-decisions.mjs";
+export { readBundleDecisions } from "./bundles-reader.mjs";
+export { setBundleItemSeen, saveBundleDecision, saveBundleGroupDecision, saveBundleBatchDecision } from "./bundles-decisions.mjs";
 export { listBundles, loadBundle } from "./bundles-reader.mjs";
 
 const PURGEABLE_MEDIA_DIRS = ["antes", "depois", "diffs", "_thumbs", "previews", PREVIOUS_IMAGES, CURRENT_IMAGES];
@@ -89,14 +89,14 @@ function importRounds(active, stage, prevSpec, spec, note, inPlace) {
     const prev = previous[id];
     const hash = itemHash(stage, item, bundleKind(spec));
     const oldHash = prev?.hash ?? (useOldSpec && old && itemHash(active, old, bundleKind(prevSpec)));
-    const changed = Boolean(prevSpec && hash !== oldHash);
+    const changed = Boolean(prevSpec && (oldHash ? hash !== oldHash : Boolean(prev)));
     const entry = {
       ...roundFields(prev, changed, item.agentNote || note), hash, hashVersion: 2,
       previousRound: null, previousRoundImage: null,
     };
     const key = archiveKey(id);
     const current = localAsset(stage, item.afterImage);
-    if (changed && oldHash) {
+    if (changed) {
       const name = cached.get(key);
       const prior = (name && localAsset(active, CURRENT_IMAGES + "/" + name)) || (useOldSpec && localAsset(active, old?.afterImage));
       if (prior) {
@@ -162,7 +162,7 @@ function beginImport(active, id) {
 export function importBundle(
   projectId,
   sourceDir,
-  { bundleId, kind, sourceThreadId, callbackUrl, contextDigest, lifecycleState, note = "" } = {},
+  { bundleId, kind, sourceThreadId, callbackUrl, contextDigest, lifecycleState, agentAssessment, note = "" } = {},
   rootDir = PROJECTS_DIR
 ) {
   const source = fs.realpathSync(sourceDir);
@@ -191,6 +191,9 @@ export function importBundle(
       if (kind !== undefined) {
         if (!KINDS.has(kind)) throw new Error("Invalid bundle kind (expected design | regression | arena)");
         spec.kind = kind;
+      }
+      if (agentAssessment) spec.agentAssessment = mergeAgentAssessment(spec.agentAssessment, agentAssessment);
+      if (kind !== undefined || agentAssessment) {
         writeJsonAtomic(path.join(stage, "review-bundle.json"), spec);
       }
       initializeBundleState(stage, spec, { sourceThreadId, callbackUrl, contextDigest, lifecycleState });

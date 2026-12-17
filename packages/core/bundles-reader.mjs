@@ -5,11 +5,25 @@ import {
   INVALID_CAPTURES, VALID_TRIAGE_PRIORITIES, roundFields, isUnread, bundleKind,
   baselineState, normalizeRun, itemHash, readRounds, bundleItems, bundleItemId,
   arenaVariantIds, arenaState, sanitizePreviewUrl, readBundleLifecycle, bundlesRoot,
-  normalizeSchemaVersion, normalizeDimensions, normalizeEval, unchangedRegression,
+  normalizeAgentAssessment, OPEN_DECISIONS_FILE, localAsset, normalizeSchemaVersion, normalizeDimensions, normalizeEval, unchangedRegression,
   normalizeBands, normalizeVideoDiff, normalizeTriagePriority, normalizeVariants,
   normalizeChromeGroups, normalizeEvalSummary, normalizeViewports
 } from "./bundles-schema.mjs";
-import { readBundleDecisions, staleDecision } from "./bundles-sidecar.mjs";
+import { readBundleDecisions as readSidecar, staleDecision } from "./bundles-sidecar.mjs";
+
+// The legacy decision merger only returns per-item and technical polish fields.
+export function readBatchHistory(dir) {
+  const file = localAsset(dir, OPEN_DECISIONS_FILE);
+  const history = file && readJsonSafe(file, null)?.batchHistory;
+  return Array.isArray(history) ? history.slice(-50) : [];
+}
+
+export function readBundleDecisions(dir) {
+  const state = readSidecar(dir);
+  const history = readBatchHistory(dir);
+  if (history.length) state.batchHistory = history;
+  return state;
+}
 
 export function listBundles(projectId, rootDir = PROJECTS_DIR) {
   const dir = bundlesRoot(projectId, rootDir);
@@ -32,7 +46,7 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
   const spec = readJsonSafe(specPath, null);
   if (!spec) return null;
 
-  const decState = readBundleDecisions(bDir);
+  const decState = readSidecar(bDir);
   const rounds = readRounds(bDir);
   const kind = bundleKind(spec);
   const rawItems = bundleItems(spec);
@@ -164,6 +178,9 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
     items,
     dir: bDir,
   };
+
+  const assessment = normalizeAgentAssessment(spec.agentAssessment);
+  if (assessment) bundle.agentAssessment = assessment;
 
   const evalSummary = normalizeEvalSummary(spec.evalSummary);
   if (evalSummary) bundle.evalSummary = evalSummary;

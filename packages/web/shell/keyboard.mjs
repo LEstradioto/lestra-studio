@@ -1,5 +1,5 @@
 import { renderAll } from "../core/runtime.mjs";
-import { setDrawer, setInteractiveFullscreen, stopAutoPanic, getInspector } from "../modules/design/controls.mjs";
+import { cancelAutoPanic, setDrawer, setInteractiveFullscreen, getInspector } from "../modules/design/controls.mjs";
 import { t as tr } from "../core/i18n.mjs";
 // Global key handling: Escape ladder, Space peek and Z loupe holds, and the app keymap dispatcher.
 /* ───────── Teclado (/design-overhaul + inspector v2 UX matrix) ───────── */
@@ -8,7 +8,7 @@ import { resolveAppShortcut } from "../core/keymap.mjs";
 import { hasUndo, undoLast } from "../core/undo.mjs";
 import { decide, requestAdjustAndComment, startDesignVoiceDictation } from "../modules/design/decisions.mjs";
 import {
-  setEvalExpanded, setFilterPop, setLens, setMore, setPinMode, setPkg, startAutoPanic, syncDesignHud,
+  setEvalExpanded, setFilterPop, setLens, setMore, setPinMode, setPkg, toggleAutoPanic, toggleColumns,
   toggleInteractivePreview,
 } from "../modules/design/hud.mjs";
 import {
@@ -73,6 +73,8 @@ function handleEscapeLadder() {
     document.activeElement.blur();
     return;
   }
+  // Stopping the motion comes before closing panels, including the filmstrip peek every navigation opens.
+  if (ui.mode === "design" && ui.autoPanicActive) { cancelAutoPanic(); return; }
   if (["design", "reels", "texts"].includes(ui.mode) && ((ui.stripOpen[ui.mode] && !ui.stripPinned[ui.mode]) || ui.stripPeek[ui.mode])) {
     setModeStrip(ui.mode, false, { instant: true });
     return;
@@ -85,7 +87,7 @@ function handleEscapeLadder() {
   if (ui.pinMode) { setPinMode(false); return; }
   if (ui.evalExpanded) { setEvalExpanded(false); return; }
   if (ui.drawerOpen) { setDrawer(false, false, { instant: true }); return; }
-  if (ui.autoPanicActive) { stopAutoPanic(); return; }
+  if (ui.mode === "design" && ui.autoPanicWanted) { cancelAutoPanic(); return; }
   if (ui.zoom > 1.02) { getInspector()?.resetZoom?.(); return; }
   if (ui.lens !== "panic") { setLens("panic"); return; }
 }
@@ -160,7 +162,6 @@ export function bindKeyboard() {
         }
       }
       e.preventDefault();
-      if (ui.mode === "design" && ui.autoPanicActive) stopAutoPanic();
       if (ui.rec.active) {
         if (undoRecStroke()) toast(tr("strokeUndone"));
         return;
@@ -194,11 +195,6 @@ export function bindKeyboard() {
     if (e.repeat && act.action === "voice-dictate") {
       e.preventDefault();
       return;
-    }
-
-    // Any key stops active Auto-Panic (WCAG 2.3.1 / Fable spec) except parameter adjustment ,/.
-    if (ui.mode === "design" && ui.autoPanicActive && act.action !== "adjust-param" && act.action !== "toggle-auto-panic") {
-      stopAutoPanic();
     }
 
     if (act.preventDefault) e.preventDefault();
@@ -348,7 +344,7 @@ export function bindKeyboard() {
         }
         break;
       case "toggle-auto-panic":
-        ui.autoPanicActive ? stopAutoPanic() : startAutoPanic(true);
+        toggleAutoPanic();
         break;
       case "set-lens":
         setLens(act.lens);
@@ -407,11 +403,7 @@ export function bindKeyboard() {
         getInspector()?.stepZoom?.(act.delta);
         break;
       case "toggle-columns":
-        ui.columns = !ui.columns;
-        if (ui.columns) ui.columnsPreferred = true;
-        ui.longHintVisible = false;
-        getInspector()?.setState?.({ columns: ui.columns }, "columns");
-        syncDesignHud();
+        toggleColumns();
         break;
       case "toggle-bands":
         getInspector()?.toggleBands?.();

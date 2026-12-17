@@ -1,6 +1,7 @@
 import { renderAll } from "../../core/runtime.mjs";
 import { getLang, t as tr, tCount as trCount } from "../../core/i18n.mjs";
 import { esc, parseUrlDeepLink, runtime, toast, ui } from "../../core/context.mjs";
+import { collectUnreadUpdates, formatRelativeTime, startUpdatesQueue } from "../../core/updates-queue.mjs";
 import { navigateDeepLink } from "../../shell/navigation.mjs";
 import { activeWorkCountsForProject } from "../../ui/filmstrip.mjs";
 import { brandMarkHtml, ic } from "../../ui/icons.mjs";
@@ -240,8 +241,96 @@ function renderRowHtml(c, globalIdx, isZero) {
   </div>`;
 }
 
+function renderUpdateRowHtml(u) {
+  const modeLabel = modeLabelOf(u.mode);
+  const roundLabel = u.round > 1 ? `r${u.round}` : tr("newRoundBadge");
+  const relTime = formatRelativeTime(u.updatedAt);
+  const metaParts = [u.projectName, modeLabel];
+  if (u.subtitle && u.subtitle !== u.title) metaParts.push(u.subtitle);
+  return `<button type="button" class="hq-upd-row" data-hq-update-key="${esc(u.key)}">
+    <span class="dot unread" aria-hidden="true"></span>
+    <span class="hq-upd-body">
+      <span class="hq-upd-top">
+        <span class="hq-upd-proj"><span class="sw" style="background:${esc(u.accent)}"></span>${esc(u.projectName)}</span>
+        <span class="hq-upd-mode">${esc(modeLabel)}</span>
+        <span class="hq-upd-round mono">${esc(roundLabel)}</span>
+        ${relTime ? `<span class="hq-upd-time mono">${esc(relTime)}</span>` : ""}
+      </span>
+      <span class="hq-upd-title">${esc(u.title)}</span>
+      ${u.agentNote ? `<span class="hq-upd-note">${esc(u.agentNote)}</span>` : (u.subtitle && u.subtitle !== u.title ? `<span class="hq-upd-note">${esc(metaParts.slice(2).join(" · "))}</span>` : "")}
+    </span>
+    <span class="hq-upd-arrow" aria-hidden="true">→</span>
+  </button>`;
+}
+
+const GROUP_ROWS_MAX = 3; // up to this many updates from one review stay as plain rows
+const GROUP_PEEK = 8;
+const INBOX_ENTRIES_MAX = 12;
+const expandedGroups = new Set();
+let showAllEntries = false;
+
+const modeLabelOf = (mode) => (mode === "design" ? tr("modeDesign") : mode === "reels" ? tr("modeVideo") : tr("modeCopy"));
+
+/** One inbox entry per update, except that a review with many updates becomes a single group. */
+export function groupUpdates(updates) {
+  const groups = new Map();
+  for (const u of updates) {
+    const key = [u.projectId, u.mode, u.bundleId || u.mode].join("::");
+    if (!groups.has(key)) groups.set(key, { key, items: [] });
+    groups.get(key).items.push(u);
+  }
+  const entries = [];
+  for (const group of groups.values()) {
+    if (group.items.length > GROUP_ROWS_MAX) entries.push(group);
+    else entries.push(...group.items.map((u) => ({ key: u.key, items: [u] })));
+  }
+  const order = new Map(updates.map((u, i) => [u.key, i]));
+  return entries.sort((a, b) => order.get(a.items[0].key) - order.get(b.items[0].key));
+}
+
+function renderUpdateGroupHtml({ key, items }) {
+  const [first] = items;
+  const open = expandedGroups.has(key);
+  const relTime = formatRelativeTime(first.updatedAt);
+  const count = trCount("updatedCount", { count: items.length });
+  return `<div class="hq-upd-group" data-hq-group="${esc(key)}" role="listitem">
+    <div class="hq-upd-group-main">
+      <button type="button" class="hq-upd-row" data-hq-update-key="${esc(first.key)}">
+        <span class="dot unread" aria-hidden="true"></span>
+        <span class="hq-upd-body">
+          <span class="hq-upd-top">
+            <span class="hq-upd-proj"><span class="sw" style="background:${esc(first.accent)}"></span>${esc(first.projectName)}</span>
+            <span class="hq-upd-mode">${esc(modeLabelOf(first.mode))}</span>
+            <span class="hq-upd-round mono">${esc(count)}</span>
+            ${relTime ? `<span class="hq-upd-time mono">${esc(relTime)}</span>` : ""}
+          </span>
+          <span class="hq-upd-title">${esc(first.bundleTitle || modeLabelOf(first.mode))}</span>
+          <span class="hq-upd-preview">
+            ${items.slice(0, 2).map((u) => `<span class="hq-upd-chip">${esc(u.title)}</span>`).join("")}
+            <span class="hq-upd-chip more">${tr("hqGroupMore", { value: items.length - 2 })}</span>
+          </span>
+        </span>
+        <span class="hq-upd-arrow" aria-hidden="true">→</span>
+      </button>
+      <button type="button" class="hq-upd-toggle" data-hq-group-toggle="${esc(key)}" aria-expanded="${open}">${open ? tr("collapse") : tr("showTop", { value: Math.min(GROUP_PEEK, items.length) })}</button>
+    </div>
+    ${open ? `<div class="hq-upd-peek">${items.slice(0, GROUP_PEEK).map(renderUpdateRowHtml).join("")}</div>` : ""}
+  </div>`;
+}
+
+function renderInboxEntriesHtml(updates) {
+  const entries = groupUpdates(updates);
+  const shown = showAllEntries ? entries : entries.slice(0, INBOX_ENTRIES_MAX);
+  const toggle = entries.length > INBOX_ENTRIES_MAX
+    ? `<button type="button" class="hq-upd-all" id="btnHqAllGroups" aria-expanded="${showAllEntries}">${showAllEntries ? tr("showFewer") : tr("showAllGroups", { value: entries.length })}</button>`
+    : "";
+  return shown.map((e) => (e.items.length > 1 ? renderUpdateGroupHtml(e) : renderUpdateRowHtml(e.items[0]))).join("") + toggle;
+}
+
 export function renderHq() {
-  const { active, zero, ordered, totalPending, totalUnread } = buildHqModel();
+  const { active, zero, ordered, totalPending } = buildHqModel();
+  const updates = collectUnreadUpdates(ui.state);
+  const totalUnread = updates.length;
   if (ui.hqActiveIdx >= ordered.length) ui.hqActiveIdx = Math.max(0, ordered.length - 1);
 
   return `<section class="scroll" id="hqView" aria-label="${tr("portfolioHq")}">
@@ -253,13 +342,30 @@ export function renderHq() {
             ? `<span class="hq-total">${trCount("portfolioPending", { count: totalPending })}</span>`
             : `<span class="hq-total zero">${ic("check")} Inbox Zero</span>`}
           ${totalUnread > 0
-            ? `<span class="hq-unread-pill hq-total-unread" title="${trCount("updatedByAgent", { count: totalUnread })}"><span class="dot unread" aria-hidden="true"></span>${trCount("updatedCount", { count: totalUnread })}</span>`
+            ? `<button type="button" id="btnHqStartUpdates" class="hq-unread-pill hq-total-unread is-action" title="${trCount("reviewUpdatesCount", { count: totalUnread })}"><span class="dot unread" aria-hidden="true"></span>${trCount("updatedCount", { count: totalUnread })}</button>`
             : ""}
         </div>
         <div class="hq-head-hint" aria-hidden="true">
           <kbd>↑</kbd><kbd>↓</kbd> ${tr("navigate")} <kbd>Enter</kbd> ${tr("or")} <kbd>1-9</kbd> ${tr("openLower")}
         </div>
       </header>
+
+      ${updates.length ? `<section class="hq-updates" id="hqUpdatesInbox" aria-label="${tr("updatesInbox")}">
+        <div class="hq-upd-head">
+          <div class="hq-upd-head-l">
+            <span class="dot unread" aria-hidden="true"></span>
+            <h2>${tr("updatesInbox")}</h2>
+            <span class="hq-upd-cnt mono">${updates.length}</span>
+          </div>
+          <button type="button" id="btnStartUpdatesQueue" class="hq-upd-start">
+            <span>${tr("reviewUpdatesQueue")}</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        </div>
+        <div class="hq-upd-list" role="list">
+          ${renderInboxEntriesHtml(updates)}
+        </div>
+      </section>` : ""}
 
       ${!ordered.length
         ? `<div class="hq-empty">
@@ -284,6 +390,34 @@ export function bindHq() {
   if (!view) return;
   const { ordered } = buildHqModel();
   const byId = new Map(ordered.map((c) => [c.id, c]));
+
+  view.querySelector("#btnHqStartUpdates")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    startUpdatesQueue();
+  });
+  view.querySelector("#btnStartUpdatesQueue")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    startUpdatesQueue();
+  });
+  view.querySelectorAll("[data-hq-group-toggle]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.hqGroupToggle;
+      if (!expandedGroups.delete(key)) expandedGroups.add(key);
+      renderAll();
+    };
+  });
+  view.querySelector("#btnHqAllGroups")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    showAllEntries = !showAllEntries;
+    renderAll();
+  });
+  view.querySelectorAll("[data-hq-update-key]").forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      startUpdatesQueue(btn.dataset.hqUpdateKey);
+    };
+  });
 
   view.querySelectorAll("[data-hq-open]").forEach((btn) => {
     btn.onclick = (e) => {

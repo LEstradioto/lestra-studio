@@ -10,6 +10,8 @@ function mosaicColsForCount(count) {
   return 3; // 5-6 -> 3x2, 7-9 -> 3x3
 }
 
+const DIFF_LAYER_HTML = `<div class="eb-layer-diff" aria-hidden="true"><img alt="" draggable="false" hidden><canvas hidden></canvas></div>`;
+
 export const withLayout = Base => class InspectorLayout extends Base {
   _t(key, params = {}) {
     const lang = this.lang || globalThis.document?.documentElement?.lang || "en";
@@ -64,7 +66,7 @@ export const withLayout = Base => class InspectorLayout extends Base {
               <img class="eb-img eb-layer-ref" decoding="async" draggable="false" alt="${this._t("beforeLabel")}">
             </div>
             <div class="eb-band-stage" aria-hidden="true"></div>
-            <div class="eb-layer-diff" aria-hidden="true"></div>
+            ${DIFF_LAYER_HTML}
             <div class="eb-band-slack-layer" aria-hidden="true"></div>
             <div class="eb-band-gutter"></div>
             <div class="eb-cut-rail">
@@ -106,7 +108,6 @@ export const withLayout = Base => class InspectorLayout extends Base {
       imgCand: root.querySelector(".eb-layer-cand"),
       imgRef: root.querySelector(".eb-layer-ref"),
       bandStage: root.querySelector(".eb-band-stage"),
-      layerDiff: root.querySelector(".eb-layer-diff"),
       bandSlack: root.querySelector(".eb-band-slack-layer"),
       bandGutter: root.querySelector(".eb-band-gutter"),
       cutGrip: root.querySelector(".eb-cut-grip"),
@@ -133,7 +134,7 @@ export const withLayout = Base => class InspectorLayout extends Base {
         <div class="eb-col-track">
           <img class="eb-img eb-layer-cand" decoding="async" draggable="false" alt="">
           <img class="eb-img eb-layer-ref" decoding="async" draggable="false" alt="">
-          <div class="eb-layer-diff" aria-hidden="true"></div>
+          ${DIFF_LAYER_HTML}
         </div>
         <div class="eb-cut-rail">
           <div class="eb-cut-mover">
@@ -149,7 +150,19 @@ export const withLayout = Base => class InspectorLayout extends Base {
         track: col.querySelector(".eb-col-track"),
         imgCand: col.querySelector(".eb-layer-cand"),
         imgRef: col.querySelector(".eb-layer-ref"),
-        layerDiff: col.querySelector(".eb-layer-diff"),
+      });
+    }
+
+    // One diff layer for the frame (index 0) and one per column, each with a mask image and a canvas
+    this._diffLayers = [...root.querySelectorAll(".eb-layer-diff")].map((layer) => ({
+      img: layer.querySelector("img"),
+      canvas: layer.querySelector("canvas"),
+    }));
+    for (const { img } of this._diffLayers) {
+      img.addEventListener("load", () => this._fitDiffImage(img));
+      img.addEventListener("error", () => {
+        this._brokenDiffUrl = img.getAttribute("src");
+        this._syncDiffLayer();
       });
     }
 
@@ -216,7 +229,7 @@ export const withLayout = Base => class InspectorLayout extends Base {
 
   _syncDomState() {
     if (!this._els?.root) return;
-    const { root, stage, imgCand, imgRef, layerDiff, evalBox, shellCap, shellBar } = this._els;
+    const { root, stage, imgCand, imgRef, evalBox, shellCap, shellBar } = this._els;
     const pair = this._resolveMediaPair();
     const effectiveLens = pair.hasPair || this._state.lens === "mosaic" ? this._state.lens : "panic";
 
@@ -227,6 +240,7 @@ export const withLayout = Base => class InspectorLayout extends Base {
     root.dataset.columns = this._state.columns && effectiveLens !== "mosaic" ? "on" : "off";
     root.dataset.bands = this._state.bands && Boolean(this._activeBands()) ? "on" : "off";
     root.dataset.pinMode = this._state.pinMode ? "true" : "false";
+    root.dataset.autoPanicFlash = String(this._state.autoPanicDiffFlash);
     root.dataset.peeking = this._state.peeking ? "true" : "false";
     root.dataset.empty = pair.candUrl || pair.refUrl ? "false" : "true";
 
@@ -245,17 +259,6 @@ export const withLayout = Base => class InspectorLayout extends Base {
     const title = this._item?.title || "";
     imgRef.alt = title ? `${pair.refLabel}: ${title}` : pair.refLabel;
     imgCand.alt = title ? this._t("afterTitle", { title }) : this._t("after");
-
-    // Heatmap / Diff layer
-    if (pair.diffUrl) {
-      root.dataset.diffMode = "mask";
-      layerDiff.style.maskImage = `url("${pair.diffUrl}")`;
-      layerDiff.style.webkitMaskImage = `url("${pair.diffUrl}")`;
-    } else {
-      root.dataset.diffMode = "blend";
-      layerDiff.style.maskImage = "";
-      layerDiff.style.webkitMaskImage = "";
-    }
 
     // Accessible stage label
     const sideText = this._state.show === "before" ? pair.refLabel : pair.candLabel;
@@ -293,8 +296,55 @@ export const withLayout = Base => class InspectorLayout extends Base {
 
     this._syncColumnLayout();
     this._syncBandMarkers();
+    this._syncDiffLayer();
     this._syncPins();
     this._syncMosaic();
+  }
+
+  /** Precomputed masks share the captures' pixel grid, so size them against the image they cover. */
+  _fitDiffImage(img) {
+    const { imgCand } = this._els;
+    if (!img.naturalWidth || !imgCand.naturalWidth) return;
+    img.style.width = `${(img.naturalWidth / imgCand.naturalWidth) * 100}%`;
+    img.style.height = `${(img.naturalHeight / imgCand.naturalHeight) * 100}%`;
+  }
+
+  /**
+   * Fill the pink diff layers when they are on screen, or ahead of time with `prepare`.
+   * Returns whether there is a diff to show.
+   */
+  _syncDiffLayer({ prepare = false } = {}) {
+    const { root, imgRef, imgCand } = this._els;
+    const { lens, diffTolerance, autoPanicDiffFlash } = this._state;
+    const pair = this._resolveMediaPair();
+    if (!pair.hasPair || !(prepare || autoPanicDiffFlash || lens === "overlay")) return false;
+
+    const layers = root.dataset.columns === "on" ? this._diffLayers : this._diffLayers.slice(0, 1);
+    const bands = root.dataset.bandAligned === "true" ? this._activeBands() : null;
+    if (pair.diffUrl && pair.diffUrl !== this._brokenDiffUrl && diffTolerance === 0 && !bands) {
+      root.dataset.diffMode = "mask";
+      for (const { img, canvas } of layers) {
+        canvas.hidden = true;
+        img.hidden = false;
+        if (img.getAttribute("src") !== pair.diffUrl) img.setAttribute("src", pair.diffUrl);
+        this._fitDiffImage(img);
+      }
+      return layers[0].img.complete && layers[0].img.naturalWidth > 0;
+    }
+
+    const diff = this._diffRenderer.render({ imgRef, imgCand, tolerance: diffTolerance, bands, bandKey: bands ? this._lastBandKey : "" });
+    root.dataset.diffMode = diff ? "canvas" : "pending";
+    for (const { img, canvas } of layers) {
+      img.hidden = true;
+      canvas.hidden = !diff;
+      if (!diff || canvas.dataset.diffKey === diff.key) continue;
+      canvas.dataset.diffKey = diff.key;
+      canvas.width = diff.canvas.width;
+      canvas.height = diff.canvas.height;
+      canvas.getContext("2d").drawImage(diff.canvas, 0, 0);
+    }
+    if (diff) root.dataset.diffPixels = String(diff.changed);
+    return Boolean(diff);
   }
 
   _normalizeBandManifest(raw) {
@@ -449,13 +499,6 @@ export const withLayout = Base => class InspectorLayout extends Base {
         if (slot.imgRef.getAttribute("src") !== pair.refUrl) slot.imgRef.setAttribute("src", pair.refUrl);
       } else if (slot.imgRef.hasAttribute("src")) {
         slot.imgRef.removeAttribute("src");
-      }
-      if (pair.diffUrl) {
-        slot.layerDiff.style.maskImage = `url("${pair.diffUrl}")`;
-        slot.layerDiff.style.webkitMaskImage = `url("${pair.diffUrl}")`;
-      } else {
-        slot.layerDiff.style.maskImage = "";
-        slot.layerDiff.style.webkitMaskImage = "";
       }
     }
   }

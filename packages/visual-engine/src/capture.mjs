@@ -2,9 +2,46 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { ALLOWED_BROWSERS, loadVisualConfig, resolveTargetUrl } from "./config.mjs";
+import { ALLOWED_BROWSERS, loadVisualConfig as expandConfig, resolveTargetUrl } from "./config.mjs";
 
-export { ALLOWED_BROWSERS, loadVisualConfig };
+export { ALLOWED_BROWSERS };
+
+function captureOptions(raw, defaults = {}) {
+  const waitUntil = raw.waitUntil ?? defaults.waitUntil ?? "load";
+  const fontWaitMs = raw.fontWaitMs ?? defaults.fontWaitMs ?? 4000;
+  const antiAliasTolerance = raw.antiAliasTolerance ?? defaults.antiAliasTolerance ?? 0.12;
+  if (!["load", "networkidle", "domcontentloaded"].includes(waitUntil)) throw new Error("Invalid waitUntil");
+  if (!Number.isFinite(fontWaitMs) || fontWaitMs < 0) throw new Error("Invalid fontWaitMs");
+  if (!Number.isFinite(antiAliasTolerance) || antiAliasTolerance < 0 || antiAliasTolerance > 1) {
+    throw new Error("Invalid antiAliasTolerance");
+  }
+  return { waitUntil, fontWaitMs: Math.min(fontWaitMs, 30000), antiAliasTolerance };
+}
+
+export function loadVisualConfig(source, baseDir, overrides) {
+  const file = typeof source === "string" ? path.resolve(baseDir || process.cwd(), source) : null;
+  if (file && !fs.existsSync(file)) throw new Error("Visual config not found: " + file);
+  let raw = source;
+  if (file) {
+    try {
+      raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (err) {
+      throw new Error("Failed to parse visual config " + file + ": " + err.message);
+    }
+  }
+  const config = expandConfig(raw, baseDir || (file && path.dirname(file)), overrides);
+  config.configPath = file;
+  Object.assign(config, captureOptions(raw));
+  let index = 0;
+  for (const [i, scenario] of config.scenarios.entries()) {
+    const opts = captureOptions(raw.scenarios[i], config);
+    Object.assign(scenario, opts);
+    for (let n = 0; n < scenario.browsers.length * scenario.viewports.length; n++) {
+      Object.assign(config.entries[index++], opts);
+    }
+  }
+  return config;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STUDIO_ROOT = path.resolve(__dirname, "..", "..", "..");
@@ -428,12 +465,17 @@ export async function captureScenarioEntry(
     maxStableAttempts = 3,
     timeoutMs = 30000,
     sampleDelayMs = 80,
+    waitUntil: defaultWaitUntil,
+    fontWaitMs: defaultFontWaitMs,
   } = {}
 ) {
   if (!browser || typeof browser.newContext !== "function") {
     throw new Error("captureScenarioEntry requires a valid Playwright browser instance");
   }
 
+  const { waitUntil, fontWaitMs } = captureOptions(entry, {
+    waitUntil: defaultWaitUntil, fontWaitMs: defaultFontWaitMs,
+  });
   const targetUrl = entry.url || resolveTargetUrl(entry, baseUrl);
   const viewport = entry.viewport || { name: "desktop", width: 1280, height: 800, scale: 1 };
   const scale = entry.scale ?? viewport.scale ?? viewport.deviceScaleFactor ?? 1;
@@ -470,7 +512,7 @@ export async function captureScenarioEntry(
 
     let response;
     try {
-      response = await page.goto(targetUrl, { waitUntil: "load", timeout: timeoutMs });
+      response = await page.goto(targetUrl, { waitUntil, timeout: timeoutMs });
     } catch (err) {
       return {
         ok: false,
@@ -538,11 +580,19 @@ export async function captureScenarioEntry(
     if (typeof page.evaluate === "function") {
       try {
         const shouldScrollLazy = entry.fullPage !== false && entry.scrollLazy !== false;
-        await page.evaluate(async (scrollThrough) => {
-          if (document.fonts && document.fonts.ready) {
-            try {
-              await document.fonts.ready;
-            } catch {}
+        await page.evaluate(async ({ scrollThrough, fontWaitMs }) => {
+          // A preload can switch rel after window.load. Wait for the sheet, then force
+          // layout so the font set sees faces requested by the newly applied rules.
+          const links = [...document.querySelectorAll('link[rel~="preload"][as="style"], link[rel~="stylesheet"]')];
+          const pending = link => !link.disabled && link.isConnected && !link.sheet &&
+            (link.relList.contains("stylesheet") || link.hasAttribute("onload") || link.onload);
+          const deadline = performance.now() + Math.min(fontWaitMs, 4000);
+          while (links.some(pending) && performance.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          void document.documentElement.offsetHeight;
+          if (document.fonts && fontWaitMs) {
+            await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, fontWaitMs))]);
           }
           const forceEager = () => {
             document.querySelectorAll('img[loading="lazy"], iframe[loading="lazy"]').forEach((el) => {
@@ -606,7 +656,7 @@ export async function captureScenarioEntry(
             })
           );
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-        }, shouldScrollLazy);
+        }, { scrollThrough: shouldScrollLazy, fontWaitMs });
       } catch {
         // Non-fatal in minimal environments without full DOM APIs
       }
@@ -614,6 +664,16 @@ export async function captureScenarioEntry(
 
     if (entry.waitMs && entry.waitMs > 0) {
       await waitPageDelay(page, entry.waitMs);
+    }
+
+    if (typeof page.evaluate === "function") {
+      await page.evaluate(async timeout => {
+        void document.documentElement.offsetHeight;
+        if (document.fonts && timeout) {
+          await Promise.race([document.fonts.ready, new Promise(resolve => setTimeout(resolve, timeout))]);
+        }
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }, fontWaitMs);
     }
 
     // Blank-page guard

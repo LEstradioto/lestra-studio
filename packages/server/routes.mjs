@@ -6,7 +6,7 @@ import {
 import { setReelSeen, updateReelStatus, upsertReel } from "../core/reels.mjs";
 import {
   archiveBundle, cleanupProjectBundles, listArchivedBundles, saveBundleDecision,
-  saveBundleGroupDecision, setBundleItemSeen, setBundleLifecycle, unarchiveBundle
+  saveBundleGroupDecision, saveBundleBatchDecision, setBundleItemSeen, setBundleLifecycle, unarchiveBundle
 } from "../core/bundles.mjs";
 import { addAnnotation, deleteAnnotation, resolveAnnotation, saveAnnotationAudio } from "../core/annotations.mjs";
 import { createRecording, deleteRecording, getRecording, listRecordings, patchRecording } from "../core/recordings.mjs";
@@ -173,6 +173,23 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
     const updated = setBundleLifecycle(projectId, bundleId, body, projectsDir);
     const state = broadcast("bundle_lifecycle");
     return sendJson(res, 200, { ok: true, lifecycle: updated.lifecycle, state });
+  }
+  const mBatchDec = /^\/bundles\/([^/]+)\/batch-decision$/.exec(sub);
+  if (req.method === "POST" && mBatchDec) {
+    try {
+      const bundleId = decodeURIComponent(mBatchDec[1]);
+      const result = saveBundleBatchDecision(projectId, bundleId, await readJsonBody(req), projectsDir, {
+        mirrorLegacyDecisions: config.mirrorLegacyDecisions,
+      });
+      activity("bundle_batch_decision", "Batch decision", { targetType: "bundle", targetId: bundleId, bundleId },
+        { meta: { batchKind: result.batchKind, status: result.status, count: result.updatedIds.length } });
+      return sendJson(res, 200, { ...result, state: broadcast("bundle_batch_decision") });
+    } catch (err) {
+      const { code, staleItemIds, changedItemIds, invalidItemIds } = err;
+      return sendJson(res, err.statusCode || 400, {
+        ok: false, error: err.message, code, staleItemIds, changedItemIds, invalidItemIds,
+      });
+    }
   }
   const mGroupDec = /^\/bundles\/([^/]+)\/group-decision$/.exec(sub);
   if (req.method === "POST" && mGroupDec) {

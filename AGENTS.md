@@ -42,6 +42,9 @@ When `packages/visual-engine` is present, Studio dynamically loads it through th
 - Run deterministic captures and import a regression bundle: `node bin/studio.mjs vrt test --project <project> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json]`.
 - Promote only hash-bound, reviewer-approved baselines (never cross-browser runs): `node bin/studio.mjs vrt promote --project <project> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]`.
 - Roll back a baseline promotion snapshot: `node bin/studio.mjs vrt revert --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]`.
+- Migrate existing PNGs with `node bin/studio.mjs vrt import-baselines --from <dir> --config <file> --baselines <dir> --dry-run --json`. Check matches before removing `--dry-run`.
+- Keep Changed / New / Errors / Unchanged separate. Only a changed prior hash triggers Updated. Capture waits for async stylesheet preloads and fonts. Check SSIM, pHash and Smart Pass alongside DOM and ARIA findings. Default `antiAliasTolerance` is 0.12.
+- Supply `agentAssessment` through `--assessment` or `--assessment-file` on `vrt test` and `import-bundle`. Inspect `batchDecisions` in `feedback --json`. Recommendations never authorize promotion.
 
 ## Journey and reel comparisons
 

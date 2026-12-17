@@ -111,7 +111,7 @@ test("Acme Studio switches live, persists via settings, and keeps query override
     await checkChrome("en");
     await scanEnglish(page, "Design");
     await keys("o");
-    await page.waitForSelector('[data-ov="onion"]');
+    await page.waitForSelector('[data-overlay-param="diffTolerance"]');
     await scanEnglish(page, "Overlay");
     await keys("m");
     await page.waitForSelector("eyeball-inspector .eb-mosaic-pane");

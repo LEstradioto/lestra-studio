@@ -245,6 +245,42 @@ export function normalizeDimensions(raw) {
   return out;
 }
 
+export function normalizeAgentAssessment(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const out = {};
+  if (typeof raw.summary === "string") out.summary = raw.summary.trim();
+  if (["agent", "engine"].includes(raw.source)) out.source = raw.source;
+  if (Array.isArray(raw.recommendations)) {
+    out.recommendations = [];
+    for (const rec of raw.recommendations) {
+      if (!["approve", "review", "caution"].includes(rec?.verdict) ||
+          !["id", "kind", "label", "rationale"].every(k => typeof rec[k] === "string" && rec[k].trim())) continue;
+      const { id, kind, label, verdict, rationale, itemIds, source } = rec;
+      if (itemIds !== undefined && (!Array.isArray(itemIds) ||
+          !itemIds.every(id => typeof id === "string" && id.trim()))) continue;
+      out.recommendations.push({
+        id, kind, label, verdict, rationale,
+        ...(itemIds && { itemIds: [...new Set(itemIds)] }),
+        ...(["agent", "engine"].includes(source) && { source }),
+      });
+    }
+  }
+  if (out.summary || out.recommendations?.length) return out;
+}
+
+export function mergeAgentAssessment(base, override) {
+  const current = normalizeAgentAssessment(base);
+  if (!override) return current;
+  const agent = normalizeAgentAssessment(override);
+  if (!agent || (override.recommendations !== undefined &&
+      (!Array.isArray(override.recommendations) || agent.recommendations?.length !== override.recommendations.length))) {
+    throw new Error("Invalid agent assessment");
+  }
+  const byId = new Map(current?.recommendations?.map(r => [r.id, r]));
+  for (const r of agent.recommendations || []) byId.set(r.id, { ...r, source: "agent" });
+  return { ...current, ...agent, source: "agent", recommendations: [...byId.values()] };
+}
+
 export function normalizeEval(raw) {
   if (!raw || typeof raw !== "object") return undefined;
   const diffRaw = raw.diffPct ?? raw.scores?.pixelDiffPct;

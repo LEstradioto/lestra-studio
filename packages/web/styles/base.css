@@ -17,7 +17,49 @@ svg.i { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentCo
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 
 .app { display: grid; grid-template-rows: var(--head) 1fr; height: 100dvh; }
+.app.in-updates-queue { grid-template-rows: var(--head) auto 1fr; }
 #main { position: relative; min-height: 0; overflow: hidden; overflow: clip; }
+
+/* Contextual Updates Queue Bar (revealed ONLY while stepping through unread updates) */
+.uq-bar {
+  display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 10px;
+  background: color-mix(in srgb, var(--st-unread) 10%, var(--panel));
+  border-bottom: 1px solid color-mix(in srgb, var(--st-unread) 28%, var(--line));
+  font-size: 12px; color: var(--ink); min-width: 0; z-index: 12;
+}
+.uq-bar[hidden] { display: none !important; }
+.uq-lead { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.uq-label { font-weight: 600; color: var(--st-unread); white-space: nowrap; }
+.uq-pos { font-size: 11.5px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.uq-rem {
+  font-size: 11px; color: var(--ink-2); padding: 1px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--st-unread) 14%, transparent); white-space: nowrap;
+}
+.uq-rem.done { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+.uq-sep { width: 1px; height: 14px; background: var(--line-2); flex-shrink: 0; }
+.uq-ctx { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; overflow: hidden; }
+.uq-proj { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; white-space: nowrap; flex-shrink: 0; }
+.uq-proj .sw { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+.uq-mode, .uq-round {
+  font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+  background: var(--hover); color: var(--ink-2); white-space: nowrap; flex-shrink: 0;
+}
+.uq-round { color: var(--st-unread); background: color-mix(in srgb, var(--st-unread) 14%, transparent); }
+.uq-note {
+  flex: 1; min-width: 0; color: var(--ink-2); font-size: 11.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.uq-acts { display: inline-flex; align-items: center; gap: 3px; flex-shrink: 0; margin-left: auto; }
+.uq-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 24px; padding: 0 8px; border-radius: 6px; font-size: 11.5px; font-weight: 500;
+  color: var(--ink); background: var(--panel); border: 1px solid var(--line);
+  white-space: nowrap; transition: background-color .13s, border-color .13s, color .13s, transform .12s var(--ease-out);
+}
+.uq-btn:active { transform: scale(0.96); }
+.uq-btn.icon { width: 24px; padding: 0; color: var(--ink-2); }
+.uq-btn.icon svg.i { width: 14px; height: 14px; }
+.uq-btn:disabled { opacity: .38; pointer-events: none; }
 
 /* Header 44px desktop · 48px iPad (641-899px) · 76px 2-row mobile (<=640px) */
 .hdr {
@@ -26,12 +68,16 @@ svg.i { width: 16px; height: 16px; flex-shrink: 0; fill: none; stroke: currentCo
 }
 .mark { width: 14px; height: 14px; border-radius: 4px; background: var(--accent); flex-shrink: 0; margin-right: 8px; }
 .mark-btn {
-  width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; margin-right: 4px;
+  position: relative; width: 28px; height: 28px; border-radius: 7px; flex-shrink: 0; margin-right: 4px;
   display: inline-flex; align-items: center; justify-content: center; color: var(--ink-2);
   transition: background-color .15s, color .15s, box-shadow .15s, transform .12s var(--ease-out);
 }
 .mark-btn:active { transform: scale(0.95); }
 .mark-btn.on { background: var(--hover); color: var(--ink); box-shadow: inset 0 0 0 1px var(--line-2); }
+.mark-btn .hq-btn-dot {
+  position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%;
+  background: var(--st-unread); box-shadow: 0 0 0 2px var(--bg); pointer-events: none;
+}
 .sys-btn {
   position: relative; display: inline-flex; align-items: center; gap: 6px;
   height: 28px; padding: 0 9px; border-radius: 999px;

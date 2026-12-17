@@ -6,8 +6,9 @@ import { bucketOf } from "../../core/buckets.mjs";
 import { applyState, refreshState, renderAll } from "../../core/runtime.mjs";
 import { t as tr } from "../../core/i18n.mjs";
 // Event wiring for the rendered Design view and its document-level listeners.
-import { STATUS_LABEL, announce, esc, projPath, send, toast, ui } from "../../core/context.mjs";
+import { STATUS_LABEL, announce, currentProject, esc, projPath, safeSet, saveViewerPrefs, send, toast, ui } from "../../core/context.mjs";
 import { undoLast } from "../../core/undo.mjs";
+import { exitUpdatesQueue } from "../../core/updates-queue.mjs";
 import { openCommandPalette } from "../../shell/command-palette.mjs";
 import {
   bindFilmstripInteractions, bindStripDots, clearStripPeekTimer, hideFsHoverCard, setBucketFilter,
@@ -21,11 +22,13 @@ import {
   decide, flushActiveDesignAutoSave, flushDesignCommentAutoSave, requestAdjustAndComment,
   scheduleDesignCommentAutoSave, startDesignVoiceDictation,
 } from "./decisions.mjs";
+import { bindBatchBar } from "./batch.mjs";
 import { bindGroupActionBar } from "./group.mjs";
 import {
   bindEvalInteraction, bindLensStrip, bindModifierWords, bindTopAbZone, bindVariantChips, setLens, setPinMode,
-  setPkg, startAutoPanic, syncDesignHud, toggleInteractivePreview,
+  setPkg, syncDesignHud, syncLensParam, syncShownSide, toggleAutoPanic, toggleColumns, toggleInteractivePreview,
 } from "./hud.mjs";
+import { bindNerdMetrics } from "./metrics.mjs";
 import {
   PREV_ROUND_SLOT, activeAnchorId, activeViewedVariant, assetUrl, designModel, filteredItems,
   itemVersionToken, prevRoundLabelFor,
@@ -84,6 +87,7 @@ export function bindDesign(proj) {
     renderAll();
   });
   document.getElementById("btnShowUnchangedDesign")?.addEventListener("click", () => setBucketFilter("design", "unchanged"));
+  document.getElementById("btnShowErrorsDesign")?.addEventListener("click", () => setBucketFilter("design", "error"));
   document.getElementById("btnShowOutDesign")?.addEventListener("click", () => setBucketFilter("design", "out"));
   bindToolRailTrigger();
   document.getElementById("btnMore")?.addEventListener("click", (e) => {
@@ -151,6 +155,7 @@ export function bindDesign(proj) {
       ui.stripPeek.design = false;
       clearStripPeekTimer("design");
       if (nextIdx === ui.designIdx) { syncStripClasses("design"); return; }
+      exitUpdatesQueue({ silent: true });
       const pickedId = m.items[nextIdx]?.id || null;
       ui.pinnedInFilter.design = null;
       flushActiveDesignAutoSave();
@@ -163,6 +168,7 @@ export function bindDesign(proj) {
   });
   bindStripDots("design", (nextIdx) => {
     if (nextIdx === ui.designIdx) return;
+    exitUpdatesQueue({ silent: true });
     hideFsHoverCard();
     const pickedId = m.items[nextIdx]?.id || null;
     ui.pinnedInFilter.design = null;
@@ -193,19 +199,30 @@ export function bindDesign(proj) {
       const st = ev.detail?.state;
       const reason = ev.detail?.reason;
       if (!st) return;
+      if (reason === "auto-panic-tick") {
+        ui.show = st.show;
+        syncShownSide();
+        return;
+      }
+      const lensChosen = ["lens", "mosaic", "mosaic-mode", "mosaic-enter", "auto-panic-start"].includes(reason);
       if (reason !== "host-sync") {
-        if (reason === "lens" || reason === "mosaic" || reason === "mosaic-mode" || reason === "mosaic-enter" || reason === "overlay-mode" || reason === "flip" || reason === "auto-panic-start") {
-          markArenaExplicitLens();
-        }
-        if (st.hasPair || reason === "lens" || reason === "mosaic" || reason === "mosaic-mode" || reason === "mosaic-enter") ui.lens = st.lens;
+        if (lensChosen || reason === "flip") markArenaExplicitLens();
+        if (st.hasPair || lensChosen) ui.lens = st.lens;
         if (st.hasPair) ui.show = st.show;
       }
-      ui.overlayMode = st.overlayMode;
-      ui.overlayOpacity = st.overlayOpacity;
-      if (reason === "param" && (st.overlayMode === "onion" || st.overlayMode === "heatmap")) {
-        ui.overlayOpacityByMode[st.overlayMode] = st.overlayOpacity;
+      if (lensChosen) safeSet("ls_lens", st.lens);
+      if (reason === "auto-panic-start") {
+        ui.autoPanicWanted = true;
+        ui.autoPanicExplicit = true;
+        ui.autoPanicHold = false;
+      } else if (reason === "auto-panic-pause") {
+        ui.autoPanicHold = true;
+      } else if (reason === "auto-panic-stop" || (lensChosen && st.lens !== "panic")) {
+        ui.autoPanicWanted = false;
       }
-      ui.overlayGain = st.overlayGain;
+      if (reason === "columns") ui.columnsPreferred = st.columns;
+      ui.overlayOpacity = st.overlayOpacity;
+      ui.diffTolerance = st.diffTolerance;
       ui.cut = st.cut;
       ui.mosaicMode = st.mosaicMode;
       ui.columns = st.columns;
@@ -213,15 +230,21 @@ export function bindDesign(proj) {
       ui.zoom = st.zoom;
       ui.autoPanicActive = st.autoPanicActive;
       ui.autoPanicMs = st.autoPanicMs;
+      if (lensChosen || reason === "param" || reason === "columns" || reason === "auto-panic-stop") saveViewerPrefs();
+      if (reason === "param") {
+        syncLensParam();
+        return;
+      }
+      if (reason === "bands" && !st.bands && ui.columnsPreferred && !st.columns) {
+        insp.setState({ columns: true }, "columns-restored");
+        return;
+      }
       if (reason === "bands-unavailable") {
         toast(tr("noAlignmentDataForThisItem"));
       }
       if (reason === "image-loaded") consumeReturnPulse();
       if (reason === "image-loaded" && st.columnLayout?.shouldHint) {
-        if (ui.columnsPreferred && !ui.columns) {
-          ui.columns = true;
-          insp.setState({ columns: true }, "auto-columns");
-        } else if (!ui.longHintShown && !ui.columns) {
+        if (!ui.longHintShown && !ui.columns) {
           ui.longHintShown = true;
           ui.longHintVisible = true;
           setTimeout(() => {
@@ -300,21 +323,17 @@ export function bindDesign(proj) {
   bindTopAbZone();
   bindVariantChips();
   bindGroupActionBar();
+  bindBatchBar();
+  bindNerdMetrics(item);
 
   const scopeKey = itemScopeKey(proj, bundle, item);
   main.querySelectorAll("[data-nav]").forEach((b) => { b.onclick = () => gotoItem(Number(b.dataset.nav)); });
   main.querySelectorAll("[data-dec]").forEach((b) => {
     b.onclick = () => decide(b.dataset.dec, { advance: b.dataset.dec === "approved" }).catch((e) => toast(e.message));
   });
-  document.getElementById("btnAutoPanic")?.addEventListener("click", () => (ui.autoPanicActive ? stopAutoPanic() : startAutoPanic(true)));
+  document.getElementById("btnAutoPanic")?.addEventListener("click", () => toggleAutoPanic());
   document.getElementById("btnToolZoom")?.addEventListener("click", () => { getInspector()?.toggleZoom?.(); });
-  document.getElementById("btnToolCols")?.addEventListener("click", () => {
-    ui.columns = !ui.columns;
-    if (ui.columns) ui.columnsPreferred = true;
-    ui.longHintVisible = false;
-    getInspector()?.setState?.({ columns: ui.columns }, "columns");
-    syncDesignHud();
-  });
+  document.getElementById("btnToolCols")?.addEventListener("click", () => toggleColumns());
   document.getElementById("btnToolBands")?.addEventListener("click", () => { getInspector()?.toggleBands?.(); });
   document.getElementById("btnInteractiveToggle")?.addEventListener("click", () => { setToolsOpen(false); toggleInteractivePreview(); });
   document.querySelectorAll("[data-ivp]").forEach((b) => {

@@ -161,7 +161,7 @@ test("optional anti-alias tolerance only suppresses intermediate edge tones", ()
   a.rgba.set([0, 0, 0, 255, 100, 100, 100]);
   b.rgba.set([0, 0, 0, 255, 140, 140, 140]);
   const opts = { beforePng: a, afterPng: b };
-  assert.equal(compareVisualPair(opts).rawDiffPixels, 1);
+  assert.equal(compareVisualPair({ ...opts, antiAliasTolerance: 0 }).rawDiffPixels, 1);
   assert.equal(compareVisualPair({ ...opts, antiAliasTolerance: 0.1 }).rawDiffPixels, 0);
   assert.equal(compareVisualPair({ beforePng: solid(1, 1, 100), afterPng: solid(1, 1, 140), antiAliasTolerance: 0.1 }).rawDiffPixels, 1);
 });

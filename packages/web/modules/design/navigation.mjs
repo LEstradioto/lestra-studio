@@ -6,6 +6,7 @@ import { t as tr } from "../../core/i18n.mjs";
 // Moving through Design: bundles, items, local variants, versions and pinned anchors.
 import { announce, currentProject, flushAllVisibleDrafts, sessionStore, toast, ui } from "../../core/context.mjs";
 import { saveSessionState } from "../../core/deep-link.mjs";
+import { exitUpdatesQueue, gotoUpdatesQueueEdge, isUpdatesQueueActive, stepUpdatesQueue } from "../../core/updates-queue.mjs";
 import { triggerStripPeek } from "../../ui/filmstrip.mjs";
 import { markArenaExplicitLens } from "./arena.mjs";
 import { flushActiveDesignAutoSave } from "./decisions.mjs";
@@ -20,6 +21,7 @@ export function selectBundle(bundleId, { announceChange = false, stackIdx, stack
   if (!proj || !bundleId) return;
   const target = (proj.bundles || []).find((b) => b.id === bundleId);
   if (!target) return;
+  exitUpdatesQueue({ silent: true });
   flushActiveDesignAutoSave();
   flushAllVisibleDrafts();
   saveSessionState();
@@ -70,6 +72,12 @@ function flashDpad(selector) {
 }
 
 export function gotoItem(delta) {
+  if (isUpdatesQueueActive()) {
+    flushActiveDesignAutoSave();
+    flashDpad(delta < 0 ? '#designDock [data-nav="-1"]' : '#designDock [data-nav="1"]');
+    stepUpdatesQueue(delta);
+    return;
+  }
   const proj = currentProject();
   const m = proj && designModel(proj);
   if (!m?.item) return;
@@ -88,6 +96,11 @@ export function gotoItem(delta) {
 }
 
 export function gotoEdge(edge) {
+  if (isUpdatesQueueActive()) {
+    flushActiveDesignAutoSave();
+    gotoUpdatesQueueEdge(edge);
+    return;
+  }
   const proj = currentProject();
   const m = proj && designModel(proj);
   if (!m?.items?.length) return;

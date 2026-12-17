@@ -11,6 +11,7 @@ import {
 } from "../../core/context.mjs";
 import { decisionChange } from "../../core/decisions.mjs";
 import { pushUndo, showUndoBar } from "../../core/undo.mjs";
+import { gotoUpdatesQueueEdge, isUpdatesQueueActive, stepUpdatesQueue } from "../../core/updates-queue.mjs";
 import { triggerStripPeek } from "../../ui/filmstrip.mjs";
 import { reelCompare, scheduleReelDiffRender, syncPrevPlayerTime, syncReelHeatPlayhead } from "./compare.mjs";
 import { closeFrameAnnotator } from "./frame-annotator.mjs";
@@ -45,6 +46,12 @@ export function filteredReels(proj = currentProject()) {
 }
 
 export function gotoReel(delta) {
+  if (isUpdatesQueueActive()) {
+    closeFrameAnnotator({ skipPendingFlush: true });
+    finalizeReelLiveNote({ clearInput: true, skipRender: true });
+    stepUpdatesQueue(delta);
+    return;
+  }
   const proj = currentProject();
   const reels = filteredReels(proj);
   if (!reels.length) return;
@@ -61,6 +68,12 @@ export function gotoReel(delta) {
 }
 
 export function gotoReelEdge(edge) {
+  if (isUpdatesQueueActive()) {
+    closeFrameAnnotator({ skipPendingFlush: true });
+    finalizeReelLiveNote({ clearInput: true, skipRender: true });
+    gotoUpdatesQueueEdge(edge);
+    return;
+  }
   const proj = currentProject();
   const reels = filteredReels(proj);
   if (!reels.length) return;
@@ -160,8 +173,9 @@ export async function decideReel(status, { quiet = false, silentConflict = false
   const change = decisionChange(proj, active, "status", status, { silentConflict });
   const prevStatus = active.status;
   // When discarding inside active queue, smoothly advance to the next visible Reel
+  const advanceInQueue = Boolean(status === "discarded" && isUpdatesQueueActive());
   let nextReelId = ui.reelId;
-  if (status === "discarded" && ui.bucketFilter.reels !== "out" && ui.bucketFilter.reels !== "all") {
+  if (status === "discarded" && !advanceInQueue && ui.bucketFilter.reels !== "out" && ui.bucketFilter.reels !== "all") {
     const visible = filteredReels(proj);
     const curIdx = visible.findIndex((r) => r.id === active.id);
     if (curIdx >= 0) {
@@ -196,6 +210,7 @@ export async function decideReel(status, { quiet = false, silentConflict = false
   announce(msg, { immediate: true });
   if (res?.state) applyState(res.state, { force: true });
   else await refreshState();
+  if (advanceInQueue) stepUpdatesQueue(1);
 }
 
 export async function openReelLiveNoteForAdjust({ quiet = false } = {}) {

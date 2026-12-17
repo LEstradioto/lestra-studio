@@ -1,5 +1,6 @@
 import { setDrawer } from "./controls.mjs";
 import { arenaHideElimByKey, arenaOptimisticByKey, itemArenaState, variantDisplayLabel, itemScopeKey } from "./arena-state.mjs";
+import { isRegression } from "../../core/buckets.mjs";
 import { applyState, refreshState, renderAll } from "../../core/runtime.mjs";
 import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
 // Design decisions: comment autosave, approve/adjust/reject, undo of each, and voice dictation into the comment.
@@ -9,6 +10,7 @@ import {
   send, setDraft, syncDraftBadges, toast, ui,
 } from "../../core/context.mjs";
 import { pushUndo } from "../../core/undo.mjs";
+import { isUpdatesQueueActive, stepUpdatesQueue } from "../../core/updates-queue.mjs";
 import { triggerStripPeek } from "../../ui/filmstrip.mjs";
 import { startVoiceDictation } from "../../ui/voice.mjs";
 import { activeViewedVariant, allQueueItems, designModel, filteredItems, isInvalidCapture } from "./model.mjs";
@@ -449,7 +451,8 @@ export async function decide(status, {
       }
     }
   }
-  const nextId = advance ? m.items[ui.designIdx + 1]?.id : item.id;
+  const advanceInQueue = Boolean(advance && status !== "pending" && isUpdatesQueueActive());
+  const nextId = (advance && !advanceInQueue) ? m.items[ui.designIdx + 1]?.id : item.id;
   const undoEntry = {
     kind: "decision",
     projectId: proj.id,
@@ -538,9 +541,16 @@ export async function decide(status, {
   announce(msg, { immediate: true });
 
   await refreshState(() => {
-    const idx = nextId ? designModel(currentProject()).items.findIndex((i) => i.id === nextId) : -1;
+    const { items } = designModel(currentProject());
+    const idx = nextId ? items.findIndex((i) => i.id === nextId) : -1;
     if (idx >= 0) ui.designIdx = idx;
+    // Deciding the last diff of a regression run opens its new captures; start those from the top.
+    else if (advance && isRegression(bundle) && !items.some((i) => i.id === item.id)) ui.designIdx = 0;
   });
+  if (advanceInQueue) {
+    stepUpdatesQueue(1);
+    return;
+  }
   if (advance) triggerStripPeek("design");
   if (focusComment) {
     requestAnimationFrame(() => {

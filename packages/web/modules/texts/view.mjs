@@ -8,6 +8,9 @@ import {
 } from "../../core/context.mjs";
 import { decisionChange } from "../../core/decisions.mjs";
 import { pushUndo, showUndoBar } from "../../core/undo.mjs";
+import {
+  exitUpdatesQueue, getUpdatesQueueSnapshot, gotoUpdatesQueueEdge, isUpdatesQueueActive, stepUpdatesQueue,
+} from "../../core/updates-queue.mjs";
 import { annotationsHtml } from "../../ui/annotations.mjs";
 import { decisionFrameMeta, decisionTabHtml, syncDecisionFrameEl } from "../../ui/decision-frame.mjs";
 import {
@@ -135,6 +138,11 @@ export async function setTextStyle(nextStyle) {
 }
 
 export function gotoTextDoc(delta) {
+  if (isUpdatesQueueActive()) {
+    flushActiveVaTextNoteAutoSave();
+    stepUpdatesQueue(delta);
+    return;
+  }
   const proj = currentProject();
   if (!proj) return;
   const { all } = filteredTextItems(proj);
@@ -151,6 +159,11 @@ export function gotoTextDoc(delta) {
 }
 
 export function gotoTextDocEdge(edge) {
+  if (isUpdatesQueueActive()) {
+    flushActiveVaTextNoteAutoSave();
+    gotoUpdatesQueueEdge(edge);
+    return;
+  }
   const proj = currentProject();
   if (!proj) return;
   const { all } = filteredTextItems(proj);
@@ -349,10 +362,20 @@ export function renderTexts(proj) {
         </div>
       </div>
       <nav class="dock" id="textDock" role="toolbar" aria-label="${tr("copyActions")}">
-        <button class="dk icon" type="button" data-text-nav="-1" data-tip="${tr("previousText")}" data-kbd="←" aria-label="${tr("previousText")}" aria-keyshortcuts="ArrowLeft" ${!active || activeIdx === 0 ? "disabled" : ""}>${ic("left")}</button>
-        <button class="count-btn ${stripOpen ? "on" : ""} ${filterBadge ? "has-filter" : ""}" type="button" id="btnTextCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${active ? bucketOf("texts", active, { proj }) : "todo"}" aria-hidden="true"></span><span>${active ? `${activeIdx + 1}/${all.length}` : `0/${bCounts.total}`}</span>${filterBadge ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
+        ${(() => {
+          const uq = getUpdatesQueueSnapshot();
+          const prevDisabled = uq ? uq.index <= 0 : (!active || activeIdx === 0);
+          const nextDisabled = uq ? (uq.index >= uq.total - 1 && uq.unreadRemaining === 0) : (!active || activeIdx >= all.length - 1);
+          const navPrevTip = uq ? tr("previousUpdate") : tr("previousText");
+          const navNextTip = uq ? tr("nextUpdate") : tr("nextText");
+          const counterText = uq ? `${uq.index + 1}/${uq.total}` : (active ? `${activeIdx + 1}/${all.length}` : `0/${bCounts.total}`);
+          const dotCls = uq ? "unread" : (active ? bucketOf("texts", active, { proj }) : "todo");
+          return `
+        <button class="dk icon" type="button" data-text-nav="-1" data-tip="${navPrevTip}" data-kbd="←" aria-label="${navPrevTip}" aria-keyshortcuts="ArrowLeft" ${prevDisabled ? "disabled" : ""}>${ic("left")}</button>
+        <button class="count-btn ${stripOpen ? "on" : ""} ${filterBadge ? "has-filter" : ""}" type="button" id="btnTextCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${dotCls}" aria-hidden="true"></span><span>${counterText}</span>${filterBadge ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
         ${filterBadge ? `<button type="button" id="chipActiveTextFilter" class="filter-chip" title="${tr("clearFilter")}">${esc(filterBadge)} <span aria-hidden="true">×</span></button>` : ""}
-        <button class="dk icon" type="button" data-text-nav="1" data-tip="${tr("nextText")}" data-kbd="→" aria-label="${tr("nextText")}" aria-keyshortcuts="ArrowRight" ${!active || activeIdx >= all.length - 1 ? "disabled" : ""}>${ic("right")}</button>
+        <button class="dk icon" type="button" data-text-nav="1" data-tip="${navNextTip}" data-kbd="→" aria-label="${navNextTip}" aria-keyshortcuts="ArrowRight" ${nextDisabled ? "disabled" : ""}>${ic("right")}</button>`;
+        })()}
         ${active ? (() => {
           const dec = active.group === "reels"
             ? (active.reelStatus === "approved_draft" || active.reelStatus === "ready_for_final" || active.reelStatus === "final" ? "approved" : active.reelStatus === "needs_changes" ? "needs_changes" : active.reelStatus === "discarded" ? "rejected" : "pending")
@@ -436,6 +459,7 @@ export function bindTexts(proj, openCommandPalette) {
     const list = filteredTextItems(proj).all;
     const target = list[nextIdx];
     if (!target || target.key === ui.textKey) return;
+    exitUpdatesQueue({ silent: true });
     hideFsHoverCard();
     flushActiveVaTextNoteAutoSave();
     ui.pinnedInFilter.texts = null;
@@ -487,6 +511,7 @@ export function bindTexts(proj, openCommandPalette) {
       ui.stripPeek.texts = false;
       clearStripPeekTimer("texts");
       if (same) { syncStripClasses("texts"); return; }
+      exitUpdatesQueue({ silent: true });
       flushActiveVaTextNoteAutoSave();
       ui.pinnedInFilter.texts = null;
       ui.textKey = b.dataset.tkey;

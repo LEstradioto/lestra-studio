@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { addAnnotation } from "../packages/core/annotations.mjs";
+import { createProject } from "../packages/core/projects.mjs";
 import { createRecording } from "../packages/core/recordings.mjs";
 import { upsertText } from "../packages/core/texts.mjs";
 import { upsertReel } from "../packages/core/reels.mjs";
@@ -1063,4 +1064,123 @@ test("Chromium: round-2 regressions (A->B->A, delete mid-POST, undo re-type, del
   });
   assert.ok(overlap.mosaicActCount >= 2, `Expected visible mosaic action buttons, saw ${overlap.mosaicActCount}`);
   assert.deepEqual(overlap.hits, [], `Mobile mosaic tab overlapped interactive controls: ${JSON.stringify(overlap)}`);
+});
+
+test("Chromium: Updates Inbox in Portfolio HQ steps item-by-item across projects and modes with live SSE", async t => {
+  const { page, origin, projectsDir } = await review(t);
+
+  // Create a second project with unread Copy updates + mark 1 Design item and 1 Video unread in acme-demo
+  createProject({ id: "beta-app", name: "Beta App", primaryColor: "#2563eb" }, projectsDir);
+  upsertText("beta-app", {
+    id: "beta-unchanged",
+    title: "Beta Non-Updated Doc",
+    body: "Should be skipped by the updates queue.",
+  }, projectsDir);
+  upsertText("beta-app", {
+    id: "beta-release-note",
+    title: "Beta Release Note",
+    body: "Initial body.",
+  }, projectsDir);
+  // Mark beta-unchanged read, and push an agent round-2 update on beta-release-note + acme-demo reel + AC-03
+  await fetch(`${origin}/api/projects/beta-app/seen`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ targetType: "text_doc", targetId: "beta-unchanged", unread: false }),
+  });
+  await fetch(`${origin}/api/projects/${project}/seen`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ targetType: "bundle_item", bundleId: "onboarding-v2", targetId: "AC-03", unread: true }),
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  upsertReel(project, {
+    id: reelId,
+    script: "Round 2 punchier hook.",
+    agentNote: "Tightened opening beat for r2",
+  }, projectsDir);
+  await new Promise((r) => setTimeout(r, 25));
+  upsertText("beta-app", {
+    id: "beta-release-note",
+    title: "Beta Release Note",
+    body: "Updated body for round 2.",
+    agentNote: "Clarified pricing sentence",
+  }, projectsDir);
+
+  // 1. Open Portfolio HQ -> blue dot on #btnHq + #hqUpdatesInbox ordered newest first (Beta Copy -> Acme Video -> Acme Design)
+  await page.goto(`${origin}/?mode=hq`, { waitUntil: "domcontentloaded" });
+  await page.waitForSelector("#hqUpdatesInbox");
+  assert.equal(await page.locator("#btnHq.has-unread .hq-btn-dot").count(), 1);
+  const inboxRows = await page.locator("#hqUpdatesInbox [data-hq-update-key]").evaluateAll((els) =>
+    els.map((el) => ({ key: el.dataset.hqUpdateKey, text: el.textContent.trim() }))
+  );
+  assert.equal(inboxRows.length, 3, `Expected 3 unread updates, saw: ${JSON.stringify(inboxRows)}`);
+  assert.equal(inboxRows[0].key, "texts::beta-app::text:beta-release-note");
+  assert.match(inboxRows[0].text, /Clarified pricing sentence/);
+  assert.equal(inboxRows[1].key, `reels::${project}::${reelId}`);
+  assert.match(inboxRows[1].text, /Tightened opening beat for r2/);
+  assert.equal(inboxRows[2].key, `design::${project}::onboarding-v2::AC-03`);
+
+  // 2. Click first update -> enters Updates Queue (1/3) on Beta App Copy
+  await page.click('[data-hq-update-key="texts::beta-app::text:beta-release-note"]');
+  await page.waitForSelector("#updatesQueueBar:not([hidden])");
+  assert.equal(await page.locator(".app.in-updates-queue").count(), 1);
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "1/3");
+  assert.equal(await page.locator("#btnTextCounter").textContent(), "1/3");
+  assert.match(page.url(), /project=beta-app&mode=texts&text=text%3Abeta-release-note/);
+
+  // 3. Wait past 1.5s auto-mark-seen -> item stays on screen (1/3) while remaining unread drops to 2
+  await page.waitForFunction(() => /2 unread left|2 restantes/i.test(document.querySelector("#updatesQueueBar .uq-rem")?.textContent || ""), { timeout: 6000 });
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "1/3");
+  assert.match(page.url(), /text%3Abeta-release-note/);
+
+  // 4. ArrowRight crosses project + mode straight to Acme Video (skipping beta-unchanged!)
+  await page.keyboard.press("ArrowRight");
+  await page.waitForSelector("#reelPlayer");
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "2/3");
+  assert.equal(await page.locator("#btnReelCounter").textContent(), "2/3");
+  assert.match(page.url(), new RegExp(`project=${project}&mode=reels&reel=${reelId}`));
+
+  // 5. ArrowLeft goes cleanly BACK to the already-read Beta Copy item (1/3)
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForSelector("#textDocSheet");
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "1/3");
+  assert.match(page.url(), /project=beta-app&mode=texts&text=text%3Abeta-release-note/);
+
+  // 6. Step forward twice -> lands on Acme Design AC-03 (3/3)
+  await page.keyboard.press("ArrowRight");
+  await page.waitForSelector("#reelPlayer");
+  await page.keyboard.press("ArrowRight");
+  await page.waitForSelector("#stageHost");
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "3/3");
+  assert.match(page.url(), new RegExp(`project=${project}&mode=design&review=onboarding-v2&item=AC-03`));
+
+  // 7. Brand-new unread r2 update arriving via SSE appends as 3/4 WITHOUT jumping off AC-03
+  upsertText("beta-app", {
+    id: "beta-unchanged",
+    title: "Beta Live SSE Update",
+    body: "Arrived while reviewing queue (r2).",
+    agentNote: "Fresh agent reply",
+  }, projectsDir);
+  await page.waitForFunction(() => document.querySelector("#updatesQueueBar .uq-pos")?.textContent === "3/4", { timeout: 6000 });
+  assert.match(page.url(), /item=AC-03/);
+
+  // 8. Pressing A on Design AC-03 approves it AND auto-advances across project+mode to 4/4 (Beta Live SSE Update)
+  await page.keyboard.press("a");
+  await page.waitForSelector("#textDocSheet");
+  assert.equal(await page.locator("#updatesQueueBar .uq-pos").textContent(), "4/4");
+  assert.match(page.url(), /project=beta-app&mode=texts&text=text%3Abeta-unchanged/);
+
+  // 9. Mobile 390x844: #updatesQueueBar never overlaps #main stage content, and Exit returns cleanly to normal nav
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const barCheck = await page.evaluate(() => {
+    const bar = document.getElementById("updatesQueueBar").getBoundingClientRect();
+    const main = document.getElementById("main").getBoundingClientRect();
+    return { barBottom: bar.bottom, mainTop: main.top, barHeight: bar.height };
+  });
+  assert.ok(barCheck.barHeight >= 24 && barCheck.barBottom <= barCheck.mainTop + 1, `Queue bar overlapped #main: ${JSON.stringify(barCheck)}`);
+
+  await page.click("#btnUqExit");
+  await page.waitForSelector("#updatesQueueBar", { state: "hidden" });
+  assert.equal(await page.locator(".app.in-updates-queue").count(), 0);
 });

@@ -303,6 +303,10 @@ test("resolvePlaywright resolves from explicit path, env var, and cwd node_modul
     path.join(pkgDir, "index.cjs"),
     `module.exports = { chromium: { launch: async () => ({ marker: "cwd-core" }) } };\n`
   );
+  // Keep the core-only fixture isolated even when TMPDIR sits inside Studio.
+  const blocked = path.join(tmp, "app", "node_modules", "playwright");
+  fs.mkdirSync(blocked);
+  fs.writeFileSync(path.join(blocked, "package.json"), JSON.stringify({ name: "playwright", exports: {} }));
   const fromCwd = await resolvePlaywright({ cwd: path.join(tmp, "app") });
   assert.equal((await fromCwd.chromium.launch()).marker, "cwd-core");
 });
@@ -702,6 +706,8 @@ module.exports = {
         cfgPath,
         "--id",
         "cli-vrt-1",
+        "--assessment",
+        "Inspect the new route",
         "--out",
         path.join(tmp, "cli-out"),
         "--playwright-path",
@@ -714,6 +720,10 @@ module.exports = {
 
   assert.equal(out.ok, true);
   assert.equal(out.bundleId, "cli-vrt-1");
+  const { agentAssessment } = loadBundle("cli-demo", out.bundleId, dataRoot);
+  assert.equal(agentAssessment.summary, "Inspect the new route");
+  assert.equal(agentAssessment.source, "agent");
+  assert.equal(agentAssessment.recommendations[0].source, "engine");
   assert.equal(out.axis, "baseline");
   assert.equal(out.counts.total, 1);
   assert.ok(out.urls.local.includes("review=cli-vrt-1"));

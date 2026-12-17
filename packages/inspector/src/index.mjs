@@ -38,13 +38,15 @@ export {
   AUTO_PANIC_MIN_MS,
   AUTO_PANIC_MAX_MS,
   AUTO_PANIC_DEFAULT_MS,
+  AUTO_PANIC_DIFF_EVERY_MS,
+  AUTO_PANIC_DIFF_DURATION_MS,
   AUTO_PANIC_MAX_DURATION_MS,
   REDUCED_MOTION_PANIC_MS,
-  REDUCED_MOTION_MAX_CYCLES,
   getAutoPanicPolicy,
   resolveShortcut,
 } from "./shortcuts.mjs";
 
+export { DIFF_MAX_PIXELS, computePinkDiff, createDiffRenderer, fitDiffSize } from "./diff-canvas.mjs";
 export { INSPECTOR_STYLES } from "./styles.mjs";
 export { EyeballInspector, defineEyeballInspector } from "./eyeball-inspector.mjs";
 

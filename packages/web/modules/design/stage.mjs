@@ -247,26 +247,32 @@ export function syncInspectorFromModel({ resetCamera = true } = {}) {
   const prevPayloadId = insp._item?.id || null;
   const payload = buildInspectorItemPayload(proj, m);
   const itemChanged = prevPayloadId !== payload.id;
+  if (itemChanged) {
+    ui.autoPanicHold = false;
+    ui.columns = ui.columnsPreferred;
+  }
   const hostState = {
     lens: m.hasPair || ui.lens === "mosaic" ? ui.lens : "panic",
     show: m.effectiveShow,
-    overlayMode: ui.overlayMode,
     overlayOpacity: ui.overlayOpacity,
-    overlayGain: ui.overlayGain,
+    diffTolerance: ui.diffTolerance,
     cut: ui.cut,
     mosaicMode: ui.mosaicMode,
     columns: ui.columns,
     ...(itemChanged ? {} : { bands: ui.bands }),
     pinMode: ui.pinMode,
     autoPanicMs: ui.autoPanicMs,
+    autoPanicWanted: ui.autoPanicWanted && !ui.autoPanicHold,
+    autoPanicExplicit: ui.autoPanicExplicit,
     anchorId: activeAnchorId(m.item, proj, m.bundle),
     candidateId: activeViewedVariant(m.item, proj, m.bundle),
     singleKeyShortcuts: ui.singleKeyShortcuts,
   };
   insp.setItem(payload, { resetCamera, state: hostState });
   tagInspectorPinMarkers(insp, payload.pins);
+  const st = insp.getState();
+  ui.autoPanicActive = st.autoPanicActive;
   if (itemChanged) {
-    const st = insp.getState();
     ui.bands = Boolean(st.bands);
     ui.zoom = st.zoom || 1;
   }
@@ -324,8 +330,9 @@ export function designRecContext(proj) {
   };
 }
 
+/** Reset what belongs to one item. Lens, columns, overlay settings and Auto-Panic are the reviewer's and stay. */
 export function resetItemState() {
-  stopAutoPanic();
+  ui.autoPanicHold = false;
   ui.zoom = 1;
   ui.interactive = false;
   ui.pendingPin = null;

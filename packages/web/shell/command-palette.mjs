@@ -2,13 +2,16 @@ import { applyDecisionFrame, applyTheme } from "./appearance.mjs";
 import { applyState, renderAll } from "../core/runtime.mjs";
 import { bucketOf } from "../core/buckets.mjs";
 import { textItemsForProject } from "../modules/texts/model.mjs";
-import { stopAutoPanic, getInspector } from "../modules/design/controls.mjs";
-import { getLang, t as tr } from "../core/i18n.mjs";
+import { cancelAutoPanic, getInspector } from "../modules/design/controls.mjs";
+import { getLang, t as tr, tCount as trCount } from "../core/i18n.mjs";
 // Command palette (⌘K) and keyboard cheatsheet modals.
 /* ───────── Paleta de Comandos (⌘K = Comandos · ⌘⇧K = Ir para) & Cheatsheet (?) ───────── */
-import { STATUS_LABEL, currentProject, esc, projPath, runtime, safeSet, send, toast, ui } from "../core/context.mjs";
+import { STATUS_LABEL, currentProject, esc, projPath, runtime, safeSet, saveViewerPrefs, send, toast, ui } from "../core/context.mjs";
 import { SHORTCUT_GROUPS } from "../core/keymap.mjs";
 import { undoLast } from "../core/undo.mjs";
+import {
+  exitUpdatesQueue, isUpdatesQueueActive, startUpdatesQueue, totalUnreadCount,
+} from "../core/updates-queue.mjs";
 import { decide, requestAdjustAndComment, startDesignVoiceDictation } from "../modules/design/decisions.mjs";
 import {
   setEvalExpanded, setLens, setPinMode, startAutoPanic, syncDesignHud, toggleInteractivePreview,
@@ -191,6 +194,27 @@ function buildCommandItems(tab = cmdTab) {
 
   // Visão 1 (⌘K): Comandos & Ações · Top comandos primeiro!
   const upd = runtime.sysStatus?.update || null;
+  const unreadTotal = totalUnreadCount(ui.state);
+  if (unreadTotal > 0) {
+    cmds.push({
+      id: "act-updates-queue",
+      group: tr("topCommands"),
+      dot: "unread",
+      label: tr("openUpdatesQueueCmd"),
+      keys: trCount("updatedCount", { count: unreadTotal }),
+      searchText: "novidades updates inbox fila azulzinho unread atualizados agente",
+      run: () => startUpdatesQueue(),
+    });
+  }
+  if (isUpdatesQueueActive()) {
+    cmds.push({
+      id: "act-exit-updates-queue",
+      group: tr("topCommands"),
+      label: tr("exitUpdatesQueueCmd"),
+      searchText: "sair fila novidades updates exit queue",
+      run: () => { exitUpdatesQueue(); renderAll(); },
+    });
+  }
   cmds.push(
     { id: "vp-full", group: tr("topCommands"), label: document.fullscreenElement ? tr("exitFullScreen") : tr("fullScreen"), keys: "F", searchText: "fullscreen tela cheia expandir", run: () => toggleFullscreen() },
     { id: "act-cheat", group: tr("topCommands"), label: tr("keyboardShortcuts"), keys: "?", searchText: "ajuda teclado shortcuts cheatsheet", run: () => openCheatsheet() },
@@ -298,13 +322,13 @@ function buildCommandItems(tab = cmdTab) {
   if (isDesignItemVisible && m?.item) {
     cmds.push(
       { id: "lens-panic", group: "Design", label: tr("flipLensAB"), keys: tr("escSpace"), run: () => setLens("panic") },
-      { id: "lens-auto", group: "Design", label: ui.autoPanicActive ? tr("stopAutoFlip") : tr("startAutoFlip"), keys: "P", run: () => (ui.autoPanicActive ? stopAutoPanic() : startAutoPanic(true)) },
+      { id: "lens-auto", group: "Design", label: (ui.autoPanicActive || ui.autoPanicWanted) ? tr("stopAutoFlip") : tr("startAutoFlip"), keys: "P", run: () => ((ui.autoPanicActive || ui.autoPanicWanted) ? cancelAutoPanic() : startAutoPanic(true)) },
       { id: "lens-slider", group: "Design", label: tr("sliderCurtainLens"), keys: "S", run: () => setLens("slider") },
       { id: "lens-overlay", group: "Design", label: tr("overlayLens"), keys: "O", run: () => getInspector()?.cycleOverlay?.() },
       { id: "lens-mosaic", group: "Design", label: tr("mosaicLens2UpGrid"), keys: "M", run: () => getInspector()?.cycleMosaic?.() },
       ...(m.hasPreview ? [{ id: "lens-interactive", group: "Design", label: ui.interactive ? tr("returnToVisualComparison") : tr("openInteractiveHtmlPreview"), keys: "X", run: () => toggleInteractivePreview() }] : []),
       { id: "vp-zoom", group: "Design", label: tr("toggleZoomFit100"), keys: "Z", run: () => getInspector()?.toggleZoom?.() },
-      { id: "vp-columns", group: "Design", label: ui.columns ? tr("disableLongPageColumns") : tr("enableLongPageColumns"), keys: "L", run: () => { ui.columns = !ui.columns; if (ui.columns) ui.columnsPreferred = true; getInspector()?.setState?.({ columns: ui.columns }, "columns"); syncDesignHud(); } },
+      { id: "vp-columns", group: "Design", label: ui.columns ? tr("disableLongPageColumns") : tr("enableLongPageColumns"), keys: "L", run: () => { ui.columns = !ui.columns; saveViewerPrefs(); getInspector()?.setState?.({ columns: ui.columns }, "columns"); syncDesignHud(); } },
       { id: "vp-bands", group: "Design", label: ui.bands ? tr("disableBandAlignment") : tr("enableBandAlignment"), keys: "B", run: () => getInspector()?.toggleBands?.() },
       { id: "act-approve", group: tr("decision"), label: tr("approveCurrentVariantAndAdvance"), keys: "A", run: () => decide("approved", { advance: true }) },
       { id: "act-adjust", group: tr("decision"), label: tr("markForChangesAndOpenNote"), keys: "C", run: () => requestAdjustAndComment() },

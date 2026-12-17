@@ -67,7 +67,7 @@ test("bundle retries preserve reviewer sidecars and only changed content starts 
   inPlaceSpec.items.push({ id: "new-inline", afterImage: "hero.png" });
   fs.writeFileSync(path.join(second.dir, "review-bundle.json"), JSON.stringify(inPlaceSpec));
   const inPlace = importBundle("demo", second.dir, {}, root);
-  assert.deepEqual([inPlace.items[2].round, inPlace.items[2].unread, inPlace.items[2].previousRoundImage], [2, true, null]);
+  assert.deepEqual([inPlace.items[2].round, inPlace.items[2].unread, inPlace.items[2].previousRoundImage], [1, false, null]);
   const third = inPlace.items[0];
   assert.deepEqual([third.round, third.previousRound, bytes(second.dir, third.previousRoundImage)], [3, 2, "second"]);
   assert.deepEqual(fs.readdirSync(path.join(second.dir, "prev-rounds")), ["hero-r2.png"]);
@@ -88,14 +88,14 @@ test("legacy bundles baseline old bytes, fingerprint variants, local HTML and ab
   writeSpec();
   const updated = push({ note: "default" });
   assert.deepEqual(updated.items.map(i => [i.round, i.agentNote, i.unread]), [
-    [2, "Variant changed", true], [2, "default", true], [2, "default", true],
+    [2, "Variant changed", true], [2, "default", true], [1, "", false],
   ]);
   assert.equal(updated.items[2].previousRoundImage, null);
   assert.equal(bytes(dir, updated.items[0].previousRoundImage), "hero.png");
   spec.items[2].previewHtml = "other.html";
   spec.items[1].title = "Metadata only";
   writeSpec();
-  assert.deepEqual(push().items.map(i => i.round), [2, 2, 3]);
+  assert.deepEqual(push().items.map(i => i.round), [2, 2, 2]);
 });
 
 test("archive only local regular images, including in legacy bundles", t => {

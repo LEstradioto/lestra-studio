@@ -5,6 +5,7 @@ import { t as tr } from "../../core/i18n.mjs";
 /* ───────── Vídeos (Dock, Atalhos, Voz e Nota Viva unificados com Design) ───────── */
 import { STATUS_LABEL, apiUrl, esc, fmtSec, getDraft, registerDraftBaseline, runtime, ui } from "../../core/context.mjs";
 import { hasUndo } from "../../core/undo.mjs";
+import { getUpdatesQueueSnapshot } from "../../core/updates-queue.mjs";
 import { annotationsHtml } from "../../ui/annotations.mjs";
 import { decisionFrameMeta, decisionTabHtml } from "../../ui/decision-frame.mjs";
 import {
@@ -327,10 +328,20 @@ export function renderReels(proj) {
         </div>
       </div>
       <nav class="dock" id="reelDock" role="toolbar" aria-label="${tr("videoActions")}">
-        <button class="dk icon" type="button" data-reel-nav="-1" data-tip="${tr("previousVideo")}" data-kbd="←" aria-label="${tr("previousVideo")}" aria-keyshortcuts="ArrowLeft" ${!active || activeIdx === 0 ? "disabled" : ""}>${ic("left")}</button>
-        <button class="count-btn ${stripOpen ? "on" : ""} ${filterBadge ? "has-filter" : ""}" type="button" id="btnReelCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${active ? bucketOf("reels", active, { proj }) : "todo"}" aria-hidden="true"></span><span>${active ? `${activeIdx + 1}/${reels.length}` : `0/${bCounts.total}`}</span>${filterBadge ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
+        ${(() => {
+          const uq = getUpdatesQueueSnapshot();
+          const prevDisabled = uq ? uq.index <= 0 : (!active || activeIdx === 0);
+          const nextDisabled = uq ? (uq.index >= uq.total - 1 && uq.unreadRemaining === 0) : (!active || activeIdx >= reels.length - 1);
+          const navPrevTip = uq ? tr("previousUpdate") : tr("previousVideo");
+          const navNextTip = uq ? tr("nextUpdate") : tr("nextVideo");
+          const counterText = uq ? `${uq.index + 1}/${uq.total}` : (active ? `${activeIdx + 1}/${reels.length}` : `0/${bCounts.total}`);
+          const dotCls = uq ? "unread" : (active ? bucketOf("reels", active, { proj }) : "todo");
+          return `
+        <button class="dk icon" type="button" data-reel-nav="-1" data-tip="${navPrevTip}" data-kbd="←" aria-label="${navPrevTip}" aria-keyshortcuts="ArrowLeft" ${prevDisabled ? "disabled" : ""}>${ic("left")}</button>
+        <button class="count-btn ${stripOpen ? "on" : ""} ${filterBadge ? "has-filter" : ""}" type="button" id="btnReelCounter" aria-expanded="${stripOpen}" aria-keyshortcuts="q" data-tip="${tr("filmstripAndFilters")}" data-kbd="Q"><span class="dot ${dotCls}" aria-hidden="true"></span><span>${counterText}</span>${filterBadge ? `<span class="filter-dot" aria-hidden="true"></span>` : ""}</button>
         ${filterBadge ? `<button type="button" id="chipActiveReelFilter" class="filter-chip" title="${tr("clearFilter")}">${esc(filterBadge)} <span aria-hidden="true">×</span></button>` : ""}
-        <button class="dk icon" type="button" data-reel-nav="1" data-tip="${tr("nextVideo")}" data-kbd="→" aria-label="${tr("nextVideo")}" aria-keyshortcuts="ArrowRight" ${!active || activeIdx >= reels.length - 1 ? "disabled" : ""}>${ic("right")}</button>
+        <button class="dk icon" type="button" data-reel-nav="1" data-tip="${navNextTip}" data-kbd="→" aria-label="${navNextTip}" aria-keyshortcuts="ArrowRight" ${nextDisabled ? "disabled" : ""}>${ic("right")}</button>`;
+        })()}
         ${active ? `
         <span class="dk-sep"></span>
         <button class="dk ok ${st === "approved_draft" ? "on" : ""}" type="button" data-reel-st="approved_draft" aria-pressed="${st === "approved_draft"}" aria-keyshortcuts="a" data-tip="${tr("approveDraft")}" data-kbd="A">${ic("check")}<span class="t">${tr("approve")}</span><kbd>A</kbd></button>
