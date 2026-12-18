@@ -316,7 +316,6 @@ export function checkDockerReady({ execFileSyncImpl = execFileSync } = {}) {
 function findFreeLoopbackPort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
-    srv.unref();
     srv.on("error", reject);
     srv.listen(0, "127.0.0.1", () => {
       const addr = srv.address();
@@ -439,7 +438,6 @@ export async function startDockerPlaywrightServer({
         (logs.trim() ? ` Container output: ${logs.trim().slice(-400)}` : "")
       ));
     }, startupTimeoutMs);
-    timer.unref?.();
 
     const onData = (chunk) => {
       const text = String(chunk || "");

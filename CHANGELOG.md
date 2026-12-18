@@ -3,6 +3,11 @@
 All notable changes to Lestra Studio are documented in this file.
 Every entry is curated for public release and scanned by `npm run check:oss-boundary`.
 
+## [0.3.1] - 2026-12-18
+
+### Fixed
+- **Node 20 event-loop compatibility in Docker capture startup:** kept the startup timeout timer and ephemeral loopback port probe referenced while awaited in `packages/visual-engine/src/docker.mjs` (still cleared deterministically on settle), fixing premature event-loop exit on Node.js 20.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
