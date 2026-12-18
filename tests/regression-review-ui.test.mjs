@@ -495,6 +495,34 @@ test("Chromium: the batch bar shows the assessment, binds hashes, undoes, and su
   assert.equal(clipped, false, "overlay sliders must not overflow horizontally at 390px");
 });
 
+test("Chromium: multi-recommendation agentAssessment matches custom kinds and prioritizes the viewed screen", async t => {
+  const assessment = {
+    recommendations: [
+      { id: "rec-mig", kind: "migration", label: "Linux to macOS migration", verdict: "approve", rationale: "Font engine change", itemIds: ["pricing"] },
+      { id: "rec-cal", kind: "capture_calibration", label: "Carousel layout shift", verdict: "caution", rationale: "Check reducedMotion", itemIds: ["long-page", "footer"] },
+      { id: "rec-new-sing", kind: "new_baseline", label: "Query route baselines", verdict: "approve", rationale: "Clean new captures", itemIds: ["new-001", "new-002"] },
+    ],
+  };
+  const { page, open, onItem, batches } = await studio(t, { bundle: {}, assessment });
+  await open("&item=pricing");
+  await onItem("pricing");
+  assert.match(await page.locator("#batchActionBar").innerText(), /Agent · approve[\s\S]*Linux to macOS migration · 1[\s\S]*Font engine change/);
+
+  await open("&item=long-page");
+  await onItem("long-page");
+  assert.match(await page.locator("#batchActionBar").innerText(), /Agent · caution[\s\S]*Carousel layout shift · 2[\s\S]*Check reducedMotion/);
+  await page.click("#btnBatchAction");
+  await page.locator("#toast.show").filter({ hasText: "2 items approved" }).waitFor();
+  assert.deepEqual(
+    [batches[0].body.batchKind, batches[0].body.assessmentId, batches[0].body.agentVerdict, batches[0].body.itemIds],
+    ["custom", "rec-cal", "caution", ["long-page", "footer"]]
+  );
+
+  await open("&filter=new_baseline");
+  await onItem("new-001");
+  assert.match(await page.locator("#batchActionBar").innerText(), /Agent · approve[\s\S]*2 new captures[\s\S]*Clean new captures/);
+});
+
 test("Chromium: without an assessment the new-baseline rationale only states what was recorded", async t => {
   const { page, open, onItem } = await studio(t, { bundle: {} });
   await open("&filter=new_baseline");

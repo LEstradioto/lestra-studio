@@ -3,6 +3,20 @@
 All notable changes to Lestra Studio are documented in this file.
 Every entry is curated for public release and scanned by `npm run check:oss-boundary`.
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Deterministic Docker Linux capture (`--docker`):** keeps Lestra Studio native on the host while running Playwright inside an ephemeral Linux container (`mcr.microsoft.com/playwright:v<version>-noble` by default, overridable via `--docker-image` and `--docker-platform`, or `"docker"` / `"runner": "docker"` in `visual.config.json`). Binds `playwright run-server` to a random loopback port with a 128-bit random path token, tunnels local dev servers (`http://127.0.0.1:3000`) through Playwright `exposeNetwork: "<loopback>"`, enforces a strict allowlist on `docker.extraArgs`, redacts WebSocket tokens from error logs, and removes containers cleanly on exit or failure.
+- **Remote WebSocket capture (`--ws-endpoint`) and `--local` override:** connect `vrt test` directly to an existing Playwright server (persistent container or CI service), or force native host capture with `--local`.
+- **Bounded parallel capture (`--concurrency <1..16>`):** speeds up large visual regression suites with a per-browser worker pool while preserving deterministic bundle item order.
+- **Configurable `reducedMotion` (`"reduce"` | `"no-preference"`):** set globally or per scenario in `visual.config.json` when `@media (prefers-reduced-motion: reduce)` changes page layout (stabilization CSS still freezes animations).
+- **Capture-environment documentation:** added Local vs. Docker Linux vs. Remote guidance and the same-rendering-environment baseline rule across `README.md`, `docs/CLI.md`, `skills/lestra-studio/SKILL.md`, `AGENTS.md`, and `ARCHITECTURE.md`.
+
+### Fixed
+- **Clean `blockUrls` neutralization:** blocked scripts, stylesheets, images, and auxiliary requests now fulfill cleanly without polluting `consoleErrorsCount` with synthetic `net::ERR_FAILED` messages.
+- **Ultra-tall PNG decode limit:** raised the safe PNG decode ceiling in `packages/visual-engine/src/png.mjs` from 32M to 64M pixels (matching `compare.mjs`) so tall full-page desktop captures decode reliably.
+- **Custom multi-recommendation batch cards:** batch approval banners in Design now render any custom agent recommendation `kind` and prioritize the recommendation matching the currently viewed screen.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added

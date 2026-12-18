@@ -8,6 +8,19 @@ export {
 
 export { runVisualSuite } from "./runner.mjs";
 
+export {
+  validateWsEndpoint,
+  validateDockerImage,
+  validateDockerExtraArgs,
+  normalizeCaptureRuntime,
+  rewriteLoopbackUrl,
+  resolvePlaywrightVersion,
+  defaultDockerImageForPlaywright,
+  checkDockerReady,
+  startDockerPlaywrightServer,
+  connectOrLaunchBrowser,
+} from "./docker.mjs";
+
 // Lazy async wrappers for engine primitives (png.mjs, compare.mjs, baselines.mjs).
 // Using dynamic import keeps startup zero-bloat and lets the runner/CLI load cleanly
 // regardless of which engine modules are installed.

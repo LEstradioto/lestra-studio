@@ -405,15 +405,66 @@ test("legacy migration prefers exact IDs, matches normalized routes, skips symli
   assert.equal(fs.readFileSync(external, "utf8"), "outside");
 });
 
-test("font waits inherit defaults, respect per-scenario overrides and cap large waits", () => {
+test("font waits and reducedMotion inherit defaults, respect overrides and validate values", () => {
   const config = { baseUrl: "http://localhost", scenarios: [{ id: "a", path: "/" }] };
   const [entry] = loadVisualConfig(config).entries;
-  assert.deepEqual([entry.waitUntil, entry.fontWaitMs], ["load", 4000]);
-  config.scenarios.push({ id: "b", path: "/b", waitUntil: "domcontentloaded", fontWaitMs: 0, antiAliasTolerance: 0 });
-  const [a, b] = loadVisualConfig({ ...config, waitUntil: "networkidle", fontWaitMs: 1e8 }).entries;
-  assert.deepEqual([a.waitUntil, a.fontWaitMs, b.waitUntil, b.fontWaitMs, b.antiAliasTolerance],
-    ["networkidle", 30000, "domcontentloaded", 0, 0]);
+  assert.deepEqual([entry.waitUntil, entry.fontWaitMs, entry.reducedMotion], ["load", 4000, "reduce"]);
+  config.scenarios.push({
+    id: "b", path: "/b", waitUntil: "domcontentloaded", fontWaitMs: 0, antiAliasTolerance: 0, reducedMotion: "reduce",
+  });
+  const [a, b] = loadVisualConfig({ ...config, waitUntil: "networkidle", fontWaitMs: 1e8, reducedMotion: "no-preference" }).entries;
+  assert.deepEqual([a.waitUntil, a.fontWaitMs, a.reducedMotion, b.waitUntil, b.fontWaitMs, b.antiAliasTolerance, b.reducedMotion],
+    ["networkidle", 30000, "no-preference", "domcontentloaded", 0, 0, "reduce"]);
   assert.throws(() => loadVisualConfig({ ...config, waitUntil: "commit" }), /waitUntil/);
+  assert.throws(() => loadVisualConfig({ ...config, reducedMotion: "auto" }), /reducedMotion/);
+});
+
+test("Chromium blockUrls neutralizes blocked resources without console errors and respects reducedMotion", async t => {
+  const { chromium } = await import("playwright");
+  const server = http.createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    const appErr = req.url === "/app-error" ? '<script>console.error("real app error")</script>' : "";
+    res.end(`<!doctype html><head>
+      <style>
+        .box { height: 60px; background: #1e293b; color: #fff; }
+        @media (prefers-reduced-motion: reduce) { .box { height: 240px; } }
+      </style>
+      <link rel="stylesheet" href="https://blocked.example.test/ping.css">
+      <script src="https://blocked.example.test/tracker.js"></script>
+    </head><body>
+      <main class="box">Carousel</main>
+      <img src="https://blocked.example.test/pixel.gif" width="1" height="1" alt="">
+      <script>fetch("https://blocked.example.test/beacon").catch(() => {});</script>
+      ${appErr}
+    </body>`);
+  });
+  const origin = await listen(t, server);
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+
+  const cleanNoPref = await captureScenarioEntry(
+    { id: "no-pref", url: origin + "/", blockUrls: ["blocked.example.test"], reducedMotion: "no-preference" },
+    { browser, sampleDelayMs: 5 }
+  );
+  assert.equal(cleanNoPref.ok, true, cleanNoPref.error);
+  assert.deepEqual(cleanNoPref.consoleErrors, []);
+  assert.deepEqual(cleanNoPref.pageErrors, []);
+  assert.equal(cleanNoPref.domSnapshot.elements.find(el => el.tag === "main").box.height, 60);
+
+  const reduced = await captureScenarioEntry(
+    { id: "reduced", url: origin + "/", blockUrls: ["blocked.example.test"], reducedMotion: "reduce" },
+    { browser, sampleDelayMs: 5 }
+  );
+  assert.equal(reduced.ok, true, reduced.error);
+  assert.deepEqual(reduced.consoleErrors, []);
+  assert.equal(reduced.domSnapshot.elements.find(el => el.tag === "main").box.height, 240);
+
+  const withAppError = await captureScenarioEntry(
+    { id: "app-err", url: origin + "/app-error", blockUrls: ["blocked.example.test"] },
+    { browser, sampleDelayMs: 5 }
+  );
+  assert.equal(withAppError.consoleErrors.length, 1);
+  assert.match(withAppError.consoleErrors[0], /real app error/);
 });
 
 test("Chromium waits for async stylesheet, then waits for a second font triggered during waitMs", async t => {

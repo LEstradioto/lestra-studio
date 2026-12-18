@@ -80,7 +80,7 @@ export function decodePng(data) {
       dataSize += length;
     } else if (type === "IEND") {
       if (length || end + 4 !== bytes.length || !dataSize) return null;
-      if (width * height > 32_000_000 || depth !== 8 || interlace || ![2, 6].includes(color)) {
+      if (width * height > 64_000_000 || depth !== 8 || interlace || ![2, 6].includes(color)) {
         return { width, height, rgba: null };
       }
       return unfilter(Buffer.concat(chunks, dataSize), width, height, color === 6 ? 4 : 3);

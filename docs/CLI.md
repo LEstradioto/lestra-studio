@@ -16,7 +16,7 @@ Run CLI commands from a Studio checkout using `node bin/studio.mjs <command>`, v
 | Command | Effect |
 | --- | --- |
 | `node bin/studio.mjs import-bundle --project <id> --dir <bundle-dir> [--kind design\|regression\|arena] [--id <bundleId>] [--note "<what changed>"] [--thread <id>] [--callback <url>]` | Import a portable review bundle (`review-bundle.json`, `antes/`, `depois/`, variants, or HTML previews) and print its deep-link. |
-| `node bin/studio.mjs vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--scenario <id>] [--playwright-path <path>] [--note "<what changed>"] [--json]` | Capture deterministic Playwright screenshots, run bidirectional `band-align` + ARIA/DOM checks, and import a regression bundle. |
+| `node bin/studio.mjs vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--docker \| --local] [--docker-image <image>] [--docker-platform <platform>] [--ws-endpoint <ws://...>] [--expose-network <rules\|none>] [--host-alias <host>] [--concurrency <n>] [--scenario <id>] [--playwright-path <path>] [--note "<what changed>"] [--json]` | Capture deterministic Playwright screenshots (locally, inside Linux Docker, or against a remote Playwright server), run bidirectional `band-align` + ARIA/DOM checks, and import a regression bundle. |
 | `node bin/studio.mjs vrt import-baselines --from <dir> --config <file> --baselines <dir> [--dry-run] [--overwrite] [--json]` | Match existing PNGs and copy their ARIA and DOM JSON companions. |
 | `node bin/studio.mjs vrt promote --project <id> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]` | Atomically promote hash-bound, reviewer-approved baselines and return a `rollbackId`. Cross-browser runs are ineligible. |
 | `node bin/studio.mjs vrt revert [--project <id>] --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]` | Restore a previous baseline promotion snapshot after checking for intervening edits. |
@@ -33,10 +33,34 @@ Run CLI commands from a Studio checkout using `node bin/studio.mjs <command>`, v
 ## Regression review
 
 - **Changed / New / Errors / Unchanged** separate differences, first captures, failed or missing captures and clean matches. A new ID starts at round 1. Updated requires a changed prior hash.
-- Set `waitUntil` to `load` (default), `domcontentloaded` or `networkidle` globally or per scenario. Async stylesheet preloads get up to 4 seconds. Fonts settle before scrolling and again after `waitMs`. Each font wait uses `fontWaitMs` (default 4000, maximum 30000).
-- `antiAliasTolerance` defaults to 0.12 on intermediate edge shades. Set it to 0 to use only `colorThreshold`. SSIM measures local structure and pHash compares low frequencies. Smart Pass requires nonzero pixel change, equal dimensions, stable capture, zero runtime/DOM/ARIA blocking findings, edge-only anti-aliasing deltas (no strong non-edge or localized high-contrast clusters), and SSIM >= 0.992 with pHash >= 0.96 and <= 3.5% raw difference.
+- Set `waitUntil` to `load` (default), `domcontentloaded` or `networkidle` globally or per scenario. Async stylesheet preloads get up to 4 seconds. Fonts settle before scrolling and again after `waitMs`. Each font wait uses `fontWaitMs` (default 4000, maximum 30000). Set `reducedMotion` to `reduce` (default) or `no-preference` globally or per scenario when CSS `@media (prefers-reduced-motion: reduce)` alters page layout (stabilization CSS still freezes animations). Blocked requests in `blockUrls` are neutralized cleanly without logging false `console.error` failures.
+- `antiAliasTolerance` defaults to 0.12 on intermediate edge shades. Set it to 0 to use only `colorThreshold`. SSIM measures local structure and pHash compares low frequencies. Smart Pass requires nonzero pixel change, equal dimensions, stable capture, zero runtime/DOM/ARIA blocking findings, edge-only anti-aliasing deltas (no strong non-edge or localized high-contrast clusters), and SSIM >= 0.992 with pHash >= 0.96 and <= 3.5% raw difference. PNG decoding and diffing support captures up to 64 million pixels (for example 1920x33333).
 - `vrt test --json` returns a `diagnostics` block (`captureErrors`, `unstableIds`, `runtimeErrorIds`, `suspectedNoiseIds`, `smartPassIds`, `newBaselinesCount`, `verifiedGroupsCount`, `calibrationHints`) so coding agents can fix capture noise (`expectStatus`, `allowBlank`, `blockUrls`, `hideSelectors`, `fontWaitMs`) before sending the review link to a human. Never raise `colorThreshold` (> 0.12) or `antiAliasTolerance` (> 0.15) to mask a real visual bug.
 - Run `vrt import-baselines` with `--dry-run --json` first. Exact `<entry.id>.png` wins over `Route_-pricing_chromium_desktop.png` for `/pricing`, followed by normalized names. Paths resolve from the working directory. Existing matches count as skipped unless you pass `--overwrite`. Symlink sources are ignored.
+
+### Capture environments: Local vs. Docker Linux vs. Remote
+
+Lestra Studio stays native on the host while `visual-engine` can launch browsers in three modes. Always keep baselines and candidates in the same rendering environment (OS, font engine, and browser build):
+
+- **Local (default):** launches native host Playwright with zero Docker overhead. Best for solo local baselines. Pass `--local` to override a config that enables Docker.
+- **Docker Linux (`--docker` or `"docker": true` / `"runner": "docker"` in `visual.config.json`):** spawns an ephemeral Linux container running `playwright run-server` on a random loopback port and unguessable path token, connects via `browserType.connect(wsEndpoint, { exposeNetwork: "<loopback>" })`, and removes the container automatically when captures finish or fail. Because loopback is tunneled by Playwright, local servers like `http://127.0.0.1:3000` work directly without `Host` header mismatches (use `--host-alias host.docker.internal` + `--expose-network none` only if you want direct container networking instead). Default image matches the installed Playwright version (`mcr.microsoft.com/playwright:v<version>-noble`); override with `--docker-image` or `docker.image`, and match the host Playwright version (or point `--playwright-path` / `LESTRA_PLAYWRIGHT_PATH` to a matching version).
+- **Remote WebSocket (`--ws-endpoint <ws://...>` or `"wsEndpoint"` in `visual.config.json`):** connects directly to an existing `playwright run-server` (for example a persistent container or CI service).
+- **Concurrency (`--concurrency <1..16>` or `"concurrency"` in `visual.config.json`):** bounds parallel browser contexts per browser (default `1` preserves sequential capture; `4` speeds up large multi-route suites while keeping deterministic bundle ordering).
+
+Example `visual.config.json` snippet for Docker Linux:
+
+```json
+{
+  "baseUrl": "http://127.0.0.1:3000",
+  "docker": {
+    "enabled": true,
+    "image": "mcr.microsoft.com/playwright:v1.62.1-noble"
+  },
+  "concurrency": 4,
+  "reducedMotion": "no-preference",
+  "scenarios": [{ "id": "home", "path": "/" }]
+}
+```
 
 ### Agent recommendations and batch decisions
 

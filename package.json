@@ -1,6 +1,6 @@
 {
   "name": "lestra-studio",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local-first design, copy and video review for teams and coding agents, with visual regression and Playwright journey comparisons.",
   "license": "MIT",
   "keywords": [

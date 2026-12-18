@@ -87,6 +87,18 @@ node bin/studio.mjs vrt promote --project acme-demo --bundle site-review --basel
 node bin/studio.mjs vrt revert --project acme-demo --baselines baselines --rollback <rollback-id> --dry-run --json
 ```
 
+#### Studio vs. Capture Environment (Local vs. Docker Linux)
+
+Lestra Studio itself runs natively on your machine (UI, diffing, `band-align`, SSIM/pHash, Smart Pass, `promote`, `revert`) and is capture-agnostic: it reviews whatever PNGs and sidecars you import.
+
+**Golden rule:** baseline and candidate screenshots must come from the same rendering environment (OS, font engine, and browser build). Comparing a macOS CoreText capture against a Linux FreeType baseline creates font-rendering noise across every page.
+
+| Capture mode | How to run | Best for |
+| --- | --- | --- |
+| **Local (default)** | `node bin/studio.mjs vrt test --project <id> --config <file> --json` | Zero-Docker solo work and local prototyping against local baselines. |
+| **Docker Linux** | `node bin/studio.mjs vrt test --project <id> --config <file> --docker --concurrency 4 --json` | Cross-machine teams, CI parity, and Linux baselines. Studio stays native while Chromium runs inside a Linux Docker container (`mcr.microsoft.com/playwright:v<version>-noble` by default) and tunnels host loopback URLs (`http://127.0.0.1:3000`) via Playwright `exposeNetwork: "<loopback>"`. |
+| **Remote WebSocket** | `node bin/studio.mjs vrt test --project <id> --config <file> --ws-endpoint ws://127.0.0.1:3000/ --json` | Reusing an already-running Playwright server or CI service container across runs. |
+
 Regression reviews group items into **Changed / New / Errors / Unchanged**. Routes without a baseline start in New. Only a change to a previously captured item marks it Updated. The engine waits for async styles and fonts, tolerates small edge differences by default (`antiAliasTolerance: 0.12`), and reports SSIM and pHash similarity. Smart Pass flags likely matches for human review.
 
 To reuse earlier captures, preview `node bin/studio.mjs vrt import-baselines --from old --config visual.config.json --baselines baselines --dry-run --json`. Remove `--dry-run` to copy matches. Add `--assessment "Check the new navigation"` or `--assessment-file review.json` to `vrt test` or `import-bundle` to supply an `agentAssessment`. Read `batchDecisions` with `node bin/studio.mjs feedback --project acme-demo --json`.

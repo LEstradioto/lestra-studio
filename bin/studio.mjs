@@ -191,10 +191,24 @@ try {
     } else if (subcmd === "test") {
       const projectId = flags.project;
       const configPath = flags.config;
-      if (!projectId || !configPath) {
+      const valueFlags = [
+        "project", "config", "base-url", "id", "baselines", "out", "note", "scenario",
+        "playwright-path", "docker-image", "docker-platform", "ws-endpoint", "expose-network",
+        "host-alias", "concurrency",
+      ];
+      if (!projectId || !configPath || valueFlags.some((key) => flags[key] === true)) {
         throw new Error(
-          'Usage: lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "..."] [--json]'
+          'Usage: lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--docker] [--docker-image <image>] [--ws-endpoint <ws://...>] [--concurrency <n>] [--note "..."] [--json]'
         );
+      }
+      if (flags.docker !== undefined && flags.docker !== true) {
+        throw new Error("Flag --docker does not take a value (use --docker-image <image> or --local).");
+      }
+      if (flags.local !== undefined && flags.local !== true) {
+        throw new Error("Flag --local does not take a value.");
+      }
+      if (flags.local && (flags.docker || flags["docker-image"] || flags["ws-endpoint"])) {
+        throw new Error("Cannot combine --local with --docker, --docker-image, or --ws-endpoint.");
       }
       const proj = loadProject(projectId);
       if (!proj) throw new Error(`Project not found: ${projectId}`);
@@ -214,12 +228,20 @@ try {
         note: typeof flags.note === "string" ? flags.note : "",
         scenarioFilter: typeof flags.scenario === "string" ? flags.scenario : null,
         playwrightPath: typeof flags["playwright-path"] === "string" ? flags["playwright-path"] : null,
+        docker: flags.local ? false : (flags.docker === true ? true : undefined),
+        dockerImage: typeof flags["docker-image"] === "string" ? flags["docker-image"] : null,
+        dockerPlatform: typeof flags["docker-platform"] === "string" ? flags["docker-platform"] : null,
+        wsEndpoint: typeof flags["ws-endpoint"] === "string" ? flags["ws-endpoint"] : null,
+        exposeNetwork: typeof flags["expose-network"] === "string" ? flags["expose-network"] : undefined,
+        hostAlias: typeof flags["host-alias"] === "string" ? flags["host-alias"] : null,
+        concurrency: typeof flags.concurrency === "string" ? Number(flags.concurrency) : undefined,
       });
       const payload = {
         ok: true,
         projectId,
         bundleId: result.bundle.id,
         axis: result.bundle.run?.axis || (flags["cross-browser"] ? "cross_browser" : "baseline"),
+        capture: result.capture,
         counts: result.counts,
         diagnostics: result.diagnostics,
         outDir: result.outDir,
@@ -230,8 +252,9 @@ try {
       } else {
         const c = result.counts || {};
         const d = result.diagnostics || {};
+        const capLabel = result.capture?.mode ? `, mode=${result.capture.mode}` : "";
         console.log(
-          `VRT ${projectId}/${payload.bundleId} (${payload.axis}) · total=${c.total ?? 0}, pending=${c.pending ?? 0}, unchanged=${c.unchanged ?? 0}, errors=${c.captureError ?? 0}${d.smartPassCount ? `, smartPass=${d.smartPassCount}` : ""}${d.suspectedNoiseCount ? `, noise=${d.suspectedNoiseCount}` : ""}`
+          `VRT ${projectId}/${payload.bundleId} (${payload.axis}${capLabel}) · total=${c.total ?? 0}, pending=${c.pending ?? 0}, unchanged=${c.unchanged ?? 0}, errors=${c.captureError ?? 0}${d.smartPassCount ? `, smartPass=${d.smartPassCount}` : ""}${d.suspectedNoiseCount ? `, noise=${d.suspectedNoiseCount}` : ""}`
         );
         if (result.urls?.local) console.log(`Local:  ${result.urls.local}`);
         if (result.urls?.public) console.log(`Public: ${result.urls.public}`);
@@ -541,7 +564,7 @@ try {
   lestra-studio import-bundle --project <id> --dir <bundle-dir> [--kind <design|regression|arena>] [--id <bundleId>] [--thread <id>] [--callback <url>] [--note "<what changed>"] [--assessment "<summary>"] [--assessment-file <json>]
   ${journeyUsage}
   ${videoDiffUsage}
-  lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--note "<what changed>"] [--json] [--assessment "<summary>"] [--assessment-file <json>]
+  lestra-studio vrt test --project <id> --config <visual.config.json> [--base-url <url>] [--id <bundleId>] [--baselines <dir>] [--cross-browser] [--docker | --local] [--docker-image <image>] [--docker-platform <platform>] [--ws-endpoint <ws://...>] [--expose-network <rules|none>] [--host-alias <host>] [--concurrency <n>] [--note "<what changed>"] [--json] [--assessment "<summary>"] [--assessment-file <json>]
   lestra-studio vrt import-baselines --from <dir> --config <file> --baselines <dir> [--dry-run] [--overwrite] [--json]
   lestra-studio vrt promote --project <id> --bundle <bundleId> --baselines <dir> [--dry-run] [--json]
   lestra-studio vrt revert [--project <id>] --baselines <dir> --rollback <rollbackId> [--dry-run] [--json]

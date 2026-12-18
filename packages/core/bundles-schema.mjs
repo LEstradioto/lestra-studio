@@ -75,7 +75,7 @@ export function baselineState(item, kind) {
 export function normalizeRun(run) {
   if (!run || typeof run !== "object" || Array.isArray(run)) return null;
   const out = {};
-  for (const key of ["runId", "producer", "producerVersion", "profile", "axis"]) {
+  for (const key of ["runId", "producer", "producerVersion", "profile", "axis", "captureMode", "captureImage", "capturePlatform"]) {
     if (typeof run[key] === "string") out[key] = run[key].trim();
   }
   for (const key of ["expectedCount", "executedCount", "missingCount", "failedCaptureCount", "omitted"]) {

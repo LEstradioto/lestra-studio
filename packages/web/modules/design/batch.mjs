@@ -66,22 +66,37 @@ export function batchPlan({ bundle, item, proj, filter = ui.bucketFilter.design,
     custom: open,
   };
   const recs = (bundle.agentAssessment?.recommendations || []).filter((r) => VERDICTS.has(r?.verdict));
+  const normalizeRecKind = (raw) => {
+    const k = String(raw || "").trim().toLowerCase();
+    if (k === "new_baseline" || k === "new_baselines") return "new_baselines";
+    if (k === "smart_pass") return "smart_pass";
+    return "custom";
+  };
+  const resolveRec = (rec) => {
+    const kind = normalizeRecKind(rec.kind);
+    const ids = rec.itemIds?.length ? new Set(rec.itemIds) : null;
+    const pool = pools[kind] || pools.custom;
+    const items = pool.filter((it) => (ids
+      ? ids.has(it.id)
+      : kind === "new_baselines" || (kind === "smart_pass" && evalOf(it, proj, bundle).smartPass === true)));
+    if (!items.length) return null;
+    const source = rec.source || bundle.agentAssessment.source || "agent";
+    const evals = items.map((it) => evalOf(it, proj, bundle));
+    const rationale = source === "engine"
+      ? (kind === "new_baselines" ? newBaselineRationale(items, evals) : kind === "smart_pass" ? smartPassRationale(evals) : rec.rationale)
+      : rec.rationale;
+    return { kind, items, label: rec.label, rationale, verdict: rec.verdict, source, assessmentId: rec.id };
+  };
 
-  for (const kind of here === "new_baseline" ? ["new_baselines", "custom"] : ["smart_pass", "new_baselines", "custom"]) {
-    for (const rec of recs.filter((r) => r.kind === kind)) {
-      const ids = rec.itemIds?.length ? new Set(rec.itemIds) : null;
-      const items = pools[kind].filter((it) => (ids
-        ? ids.has(it.id)
-        : kind === "new_baselines" || (kind === "smart_pass" && evalOf(it, proj, bundle).smartPass === true)));
-      if (items.length) {
-        const source = rec.source || bundle.agentAssessment.source || "agent";
-        const evals = items.map((it) => evalOf(it, proj, bundle));
-        const rationale = source === "engine"
-          ? (kind === "new_baselines" ? newBaselineRationale(items, evals) : kind === "smart_pass" ? smartPassRationale(evals) : rec.rationale)
-          : rec.rationale;
-        return { kind, items, label: rec.label, rationale, verdict: rec.verdict, source, assessmentId: rec.id };
-      }
-    }
+  // Prefer an agent/engine recommendation that explicitly targets the screen the reviewer is looking at.
+  const matchingRecs = recs.map(resolveRec).filter(Boolean);
+  const directRec = matchingRecs.find((plan) => plan.items.some((it) => it.id === item.id));
+  if (directRec) return directRec;
+
+  const preferredOrder = here === "new_baseline" ? ["new_baselines", "custom"] : ["smart_pass", "new_baselines", "custom"];
+  for (const kind of preferredOrder) {
+    const rec = matchingRecs.find((plan) => plan.kind === kind);
+    if (rec) return rec;
     const items = kind === "new_baselines" && here === "new_baseline"
       ? pools.new_baselines
       : kind === "smart_pass"

@@ -95,7 +95,13 @@ test("PNG rejects bad structure, CRC, filters, compressed streams and truncation
 });
 
 test("large and unsupported PNGs retain dimensions without certifying a comparison", () => {
-  const large = { width: 8000, height: 4001, compressed: deflateSync(Buffer.alloc(24001 * 4001), { level: 1 }) };
+  const ultraTall = fixturePng({ width: 1920, height: 18000, compressed: deflateSync(Buffer.alloc((1920 * 3 + 1) * 18000), { level: 1 }) });
+  const decodedTall = decodePng(ultraTall);
+  assert.equal(decodedTall.width, 1920);
+  assert.equal(decodedTall.height, 18000);
+  assert.ok(decodedTall.rgba instanceof Uint8Array);
+
+  const large = { width: 8000, height: 8001, compressed: deflateSync(Buffer.alloc((8000 * 3 + 1) * 8001), { level: 1 }) };
   for (const opts of [large, { depth: 16, rows: Array(13).fill(0) }, { interlace: 1, rows: Array(8).fill(0) }]) {
     const data = fixturePng(opts);
     assert.deepEqual(decodePng(data), { width: opts.width || 2, height: opts.height || 1, rgba: null });

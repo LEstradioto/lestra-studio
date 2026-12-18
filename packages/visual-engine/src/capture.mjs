@@ -3,6 +3,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ALLOWED_BROWSERS, loadVisualConfig as expandConfig, resolveTargetUrl } from "./config.mjs";
+import { normalizeCaptureRuntime } from "./docker.mjs";
 
 export { ALLOWED_BROWSERS };
 
@@ -10,12 +11,14 @@ function captureOptions(raw, defaults = {}) {
   const waitUntil = raw.waitUntil ?? defaults.waitUntil ?? "load";
   const fontWaitMs = raw.fontWaitMs ?? defaults.fontWaitMs ?? 4000;
   const antiAliasTolerance = raw.antiAliasTolerance ?? defaults.antiAliasTolerance ?? 0.12;
+  const reducedMotion = raw.reducedMotion ?? defaults.reducedMotion ?? "reduce";
   if (!["load", "networkidle", "domcontentloaded"].includes(waitUntil)) throw new Error("Invalid waitUntil");
   if (!Number.isFinite(fontWaitMs) || fontWaitMs < 0) throw new Error("Invalid fontWaitMs");
   if (!Number.isFinite(antiAliasTolerance) || antiAliasTolerance < 0 || antiAliasTolerance > 1) {
     throw new Error("Invalid antiAliasTolerance");
   }
-  return { waitUntil, fontWaitMs: Math.min(fontWaitMs, 30000), antiAliasTolerance };
+  if (!["reduce", "no-preference"].includes(reducedMotion)) throw new Error("Invalid reducedMotion");
+  return { waitUntil, fontWaitMs: Math.min(fontWaitMs, 30000), antiAliasTolerance, reducedMotion };
 }
 
 export function loadVisualConfig(source, baseDir, overrides) {
@@ -31,6 +34,7 @@ export function loadVisualConfig(source, baseDir, overrides) {
   }
   const config = expandConfig(raw, baseDir || (file && path.dirname(file)), overrides);
   config.configPath = file;
+  config.capture = normalizeCaptureRuntime(raw, overrides);
   Object.assign(config, captureOptions(raw));
   let index = 0;
   for (const [i, scenario] of config.scenarios.entries()) {
@@ -457,6 +461,42 @@ async function checkPageBlank(page) {
  * Playwright browser context with anti-flake stabilization, HTTP status guard,
  * blank-page guard, double-sample stability check, ARIA snapshot, and DOM snapshot.
  */
+const TRANSPARENT_GIF_1X1 = Buffer.from(
+  "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+  "base64"
+);
+
+function matchesRoutePattern(matcher, urlStr) {
+  if (!urlStr) return false;
+  if (typeof matcher === "function") {
+    try { return Boolean(matcher(urlStr)); } catch { return false; }
+  }
+  if (matcher instanceof RegExp) return matcher.test(urlStr);
+  if (typeof matcher === "string") {
+    if (matcher.includes("*")) {
+      const escaped = matcher.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+      return new RegExp(`^${escaped}$`).test(urlStr);
+    }
+    return urlStr.includes(matcher);
+  }
+  return false;
+}
+
+function neutralizeBlockedRoute(route) {
+  if (typeof route?.fulfill !== "function") return route.abort();
+  const rtype = typeof route.request?.()?.resourceType === "function" ? route.request().resourceType() : "";
+  if (rtype === "script") {
+    return route.fulfill({ status: 200, contentType: "application/javascript; charset=utf-8", body: "" });
+  }
+  if (rtype === "stylesheet") {
+    return route.fulfill({ status: 200, contentType: "text/css; charset=utf-8", body: "" });
+  }
+  if (rtype === "image") {
+    return route.fulfill({ status: 200, contentType: "image/gif", body: TRANSPARENT_GIF_1X1 });
+  }
+  return route.fulfill({ status: 204, body: "" });
+}
+
 export async function captureScenarioEntry(
   entry,
   {
@@ -467,31 +507,40 @@ export async function captureScenarioEntry(
     sampleDelayMs = 80,
     waitUntil: defaultWaitUntil,
     fontWaitMs: defaultFontWaitMs,
+    reducedMotion: defaultReducedMotion,
   } = {}
 ) {
   if (!browser || typeof browser.newContext !== "function") {
     throw new Error("captureScenarioEntry requires a valid Playwright browser instance");
   }
 
-  const { waitUntil, fontWaitMs } = captureOptions(entry, {
-    waitUntil: defaultWaitUntil, fontWaitMs: defaultFontWaitMs,
+  const { waitUntil, fontWaitMs, reducedMotion } = captureOptions(entry, {
+    waitUntil: defaultWaitUntil, fontWaitMs: defaultFontWaitMs, reducedMotion: defaultReducedMotion,
   });
   const targetUrl = entry.url || resolveTargetUrl(entry, baseUrl);
   const viewport = entry.viewport || { name: "desktop", width: 1280, height: 800, scale: 1 };
   const scale = entry.scale ?? viewport.scale ?? viewport.deviceScaleFactor ?? 1;
   const pageErrors = [];
   const consoleErrors = [];
+  const blockedUrls = new Set();
+  const blockedMatchers = Array.isArray(entry.blockUrls)
+    ? entry.blockUrls.map(buildRouteMatcher)
+    : [];
 
   const context = await browser.newContext({
     viewport: { width: viewport.width, height: viewport.height },
     deviceScaleFactor: scale,
-    reducedMotion: "reduce",
+    reducedMotion,
   });
 
   try {
-    if (Array.isArray(entry.blockUrls) && entry.blockUrls.length > 0 && typeof context.route === "function") {
-      for (const pattern of entry.blockUrls) {
-        await context.route(buildRouteMatcher(pattern), (route) => route.abort());
+    if (blockedMatchers.length > 0 && typeof context.route === "function") {
+      for (const matcher of blockedMatchers) {
+        await context.route(matcher, (route) => {
+          const reqUrl = typeof route?.request?.()?.url === "function" ? route.request().url() : "";
+          if (reqUrl) blockedUrls.add(reqUrl);
+          return neutralizeBlockedRoute(route);
+        });
       }
     }
 
@@ -505,6 +554,15 @@ export async function captureScenarioEntry(
         const type = typeof msg?.type === "function" ? msg.type() : msg?.type;
         if (type === "error") {
           const text = typeof msg?.text === "function" ? msg.text() : String(msg);
+          const locUrl = typeof msg?.location === "function" ? String(msg.location()?.url || "") : "";
+          if (
+            blockedMatchers.length > 0 &&
+            /Failed to load resource: net::ERR_(?:FAILED|BLOCKED_BY_CLIENT)/i.test(text) &&
+            (blockedUrls.has(locUrl) ||
+              blockedMatchers.some((m) => matchesRoutePattern(m, locUrl) || matchesRoutePattern(m, text)))
+          ) {
+            return;
+          }
           consoleErrors.push(text);
         }
       });
