@@ -4,7 +4,7 @@ import { setInteractiveFullscreen, stopAutoPanic } from "../modules/design/contr
 import { setMobileProjPop, fetchHqData, setSysPop } from "./system-popover.mjs";
 import { t as tr } from "../core/i18n.mjs";
 // Project and mode navigation: switching, cycling and deep-link jumps.
-import { MODES, announce, flushAllVisibleDrafts, normalizeMode, safeSet, toast, ui } from "../core/context.mjs";
+import { MODES, announce, flushAllVisibleDrafts, isRecBusy, normalizeMode, safeSet, toast, ui } from "../core/context.mjs";
 import { applyDeepLinkToState, restoreProjectSession, saveSessionState } from "../core/deep-link.mjs";
 import { cancelAutoMarkSeen } from "../core/seen.mjs";
 import { bindUpdatesQueueNavigator, exitUpdatesQueue } from "../core/updates-queue.mjs";
@@ -105,6 +105,51 @@ export function navigateDeepLink(dl, { keepUpdatesQueue = false } = {}) {
   const ok = applyDeepLinkToState(dl);
   if (ok) {
     if (ui.mode !== "hq") lastProjectMode = ui.mode;
+    renderAll();
+  }
+  return ok;
+}
+
+/** Flip the view lens between the Stage carousel and the Spatial Canvas. */
+export function switchLens(next) {
+  const view = next === "canvas" ? "canvas" : "stage";
+  if (ui.view === view) return false;
+  // Review recordings capture the Stage and keep their controls there.
+  if (view === "canvas" && isRecBusy()) {
+    toast(tr("canvasStopRecordingFirst"));
+    return false;
+  }
+  cancelAutoMarkSeen();
+  closeFrameAnnotator({ skipPendingFlush: true });
+  flushActiveDesignAutoSave();
+  flushActiveReelNoteAutoSave();
+  flushActiveVaTextNoteAutoSave();
+  flushAllVisibleDrafts();
+  stopAutoPanic();
+  if (ui.interactiveFullscreen) setInteractiveFullscreen(false, { skipRender: true });
+  setMobileProjPop(false);
+  setToolsOpen(false);
+  setSysPop(false);
+  ui.view = view;
+  // The board shows project work, so HQ and Guide step into the last project mode first.
+  if (view === "canvas" && !["design", "reels", "texts"].includes(ui.mode)) {
+    ui.mode = ["design", "reels", "texts"].includes(lastProjectMode) ? lastProjectMode : "design";
+    safeSet("ls_mode", ui.mode);
+  }
+  renderAll();
+  announce(tr(view === "canvas" ? "canvasLensOn" : "canvasLensOff"), { immediate: true });
+  return true;
+}
+
+/** Leave the Canvas for the exact Stage item a card or note belongs to. */
+export function openInStage(link, { interactive = false } = {}) {
+  ui.view = "stage";
+  const ok = navigateDeepLink({
+    project: ui.projectId, mode: "", review: "", item: "", reel: "", text: "", filter: "", drawer: null, time: null, rev: null,
+    ...link, view: "stage", hasAny: true,
+  });
+  if (ok && interactive) {
+    ui.interactive = true;
     renderAll();
   }
   return ok;

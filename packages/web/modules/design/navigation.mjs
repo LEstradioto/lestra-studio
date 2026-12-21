@@ -13,7 +13,7 @@ import { flushActiveDesignAutoSave } from "./decisions.mjs";
 import { resetGroupBundleState } from "./group.mjs";
 import {
   PREV_ROUND_SLOT, activeAnchorId, activeViewedVariant, designModel, filteredItems, formatBundleDisplay,
-  prevRoundLabelFor, sortedBundles,
+  itemVersionToken, prevRoundLabelFor, sortedBundles,
 } from "./model.mjs";
 
 export function selectBundle(bundleId, { announceChange = false, stackIdx, stackTotal } = {}) {
@@ -142,8 +142,12 @@ export function selectLocalVariant(variantId) {
   }
   syncInspectorFromModel({ resetCamera: false });
   const iframe = document.getElementById("interactiveFrame");
-  if (iframe && nextModel.previewUrl && iframe.src !== new URL(nextModel.previewUrl, location.href).href) {
-    iframe.src = nextModel.previewUrl;
+  if (iframe && nextModel.previewUrl) {
+    const nextKey = `${nextModel.previewUrl}|${itemVersionToken(nextModel.item)}`;
+    if (iframe.dataset.previewKey !== nextKey || iframe.src !== new URL(nextModel.previewUrl, location.href).href) {
+      iframe.dataset.previewKey = nextKey;
+      iframe.src = nextModel.previewUrl;
+    }
   }
   const wrap = document.getElementById("interactiveWrap");
   if (wrap && !ui.interactiveViewportByItem[scopeKey]) {

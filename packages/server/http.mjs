@@ -1,7 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { resolveInside } from "../core/storage.mjs";
+
+const GZIP_MIN_BYTES = 1024;
+
+export function acceptsGzip(req) {
+  const raw = String(req?.headers?.["accept-encoding"] || "");
+  if (!/\bgzip\b/i.test(raw)) return false;
+  return !/\bgzip\s*;\s*q\s*=\s*0(?:\.0*)?(?:\s*,|\s*$)/i.test(raw);
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const WEB_DIR = path.resolve(__dirname, "..", "web");
@@ -33,6 +42,8 @@ const MIME = {
   ".wav": "audio/wav",
   ".ogg": "audio/ogg",
   ".mp3": "audio/mpeg",
+  ".srt": "application/x-subrip; charset=utf-8",
+  ".vtt": "text/vtt; charset=utf-8",
 };
 
 export const NO_CACHE = {
@@ -153,14 +164,31 @@ export async function readJsonBody(req, limit = 2 * 1024 * 1024) {
   return JSON.parse(buf.toString("utf8"));
 }
 
+export function sendPreEncodedJson(res, status, rawBuf, gzBuf = null) {
+  const req = res.req;
+  const useGzip = rawBuf.length >= GZIP_MIN_BYTES && acceptsGzip(req);
+  const body = useGzip ? (gzBuf || zlib.gzipSync(rawBuf, { level: 1 })) : rawBuf;
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(body.length),
+    "Vary": "Accept-Encoding",
+    ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
+    ...NO_CACHE,
+  };
+  res.writeHead(status, headers);
+  res.end(req?.method === "HEAD" ? undefined : body);
+}
+
 export function sendJson(res, status, obj) {
   const buf = Buffer.from(JSON.stringify(obj), "utf8");
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": String(buf.length), ...NO_CACHE });
-  res.end(buf);
+  sendPreEncodedJson(res, status, buf);
 }
 
 function buildWeakEtag(stat) {
-  return `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  const ino = stat.ino !== undefined ? stat.ino.toString(16) : "0";
+  const mtime = stat.mtimeNs !== undefined ? stat.mtimeNs.toString(16) : Math.trunc(stat.mtimeMs).toString(16);
+  const ctime = stat.ctimeNs !== undefined ? stat.ctimeNs.toString(16) : Math.trunc(stat.ctimeMs || 0).toString(16);
+  return `W/"${ino}-${stat.size.toString(16)}-${mtime}-${ctime}"`;
 }
 
 function etagMatches(header, etag) {
@@ -252,15 +280,26 @@ export function serveUiAsset(req, res, area, encodedPath) {
   try {
     const target = fs.realpathSync(resolveInside(root, rel));
     resolveInside(fs.realpathSync(root), target);
-    const stat = fs.statSync(target);
+    const stat = fs.statSync(target, { bigint: true });
     if (!stat.isFile() || !extensions.has(path.extname(target))) return sendJson(res, 404, { error: "Asset not found" });
-    const body = req.method === "HEAD" ? undefined : fs.readFileSync(target);
+    const etag = buildWeakEtag(stat);
+    if (etagMatches(req.headers["if-none-match"], etag)) {
+      res.writeHead(304, { "ETag": etag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding" });
+      return res.end();
+    }
+    const rawSize = Number(stat.size);
+    const useGzip = rawSize >= GZIP_MIN_BYTES && acceptsGzip(req);
+    const rawBody = req.method === "HEAD" && !useGzip ? null : fs.readFileSync(target);
+    const body = useGzip ? zlib.gzipSync(rawBody, { level: 1 }) : rawBody;
     res.writeHead(200, {
       "Content-Type": MIME[ext],
-      "Content-Length": body?.length ?? stat.size,
+      "Content-Length": String(body ? body.length : rawSize),
+      "ETag": etag,
       "Cache-Control": "no-cache",
+      "Vary": "Accept-Encoding",
+      ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
     });
-    return res.end(body);
+    return res.end(req.method === "HEAD" ? undefined : body);
   } catch {
     return sendJson(res, 404, { error: "Asset not found" });
   }

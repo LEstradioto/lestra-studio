@@ -58,6 +58,8 @@ Return my project's Guide URL from node bin/studio.mjs link --project "<slug>"
 
 Decisions, notes, and drafts auto-save and broadcast over SSE to every open tab and device (including iPad Safari). Press `?` for shortcuts, `⌘K` / `Ctrl+K` for the command palette, or open **History** to inspect archived items and restore any decision in one click. Switch the UI language between **English** and **Portuguese (`PT-BR`)** from the System menu.
 
+**Spatial Canvas (Beta, opt-in).** Turn on **Spatial Canvas (Beta)** in the System menu to reveal a `Stage | Canvas` switch in the header (or open a link with `?view=canvas`). Canvas lays out the same project on one board: design, video and copy cards with their real decisions, notes as stickies (`N`), text labels (`T`), pen, arrow and box ink (`D`, `A`, `R`), and drawing on a paused video frame. Card positions and board ink are saved per project in `.canvas-layout.json`; everything else stays in the normal review data, so Stage and Canvas always show the same review.
+
 ## Key workflows
 
 ### Continuous Review Recordings (`⇧R`)

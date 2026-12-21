@@ -5,7 +5,13 @@
 export const STROKE_INK = "#f5a524";
 const STROKE_HALO = "rgba(11, 11, 13, 0.72)";
 const HALO_EXTRA = 3.4; // halo width beyond the ink, in stroke units
-const WIDTH = { pen: 3.2, rect: 2.8, arrow: 3.2 };
+const WIDTH = { pen: 3.2, rect: 2.8, arrow: 3.2, line: 3.2 };
+const SAFE_COLOR = /^#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i;
+
+/** Ink for one stroke: its own `color` when it is a plain hex value, otherwise the shared recording ink. */
+export function strokeInk(stroke) {
+  return typeof stroke?.color === "string" && SAFE_COLOR.test(stroke.color) ? stroke.color : STROKE_INK;
+}
 const RECT_RADIUS = 4;
 const MIN_ARROW_PX = 3;
 
@@ -44,6 +50,10 @@ function strokeGeometry(stroke, box) {
     if (w < 2 || h < 2) return null;
     return { tool: "rect", width, halo, x: Math.min(x1, x2), y: Math.min(y1, y2), w, h, r: RECT_RADIUS * unit };
   }
+  if (stroke.tool === "line") {
+    if (Math.hypot(x2 - x1, y2 - y1) < MIN_ARROW_PX) return null;
+    return { tool: "pen", width, halo, points: [[x1, y1], [x2, y2]] };
+  }
   if (stroke.tool === "arrow") {
     const dist = Math.hypot(x2 - x1, y2 - y1);
     if (dist < MIN_ARROW_PX) return null;
@@ -77,7 +87,8 @@ export function drawStroke(c2d, stroke, box, { alpha = 1 } = {}) {
   c2d.globalAlpha = alpha;
   c2d.lineCap = "round";
   c2d.lineJoin = "round";
-  for (const [style, width] of [[STROKE_HALO, g.halo], [STROKE_INK, g.width]]) {
+  const ink = strokeInk(stroke);
+  for (const [style, width] of [[STROKE_HALO, g.halo], [ink, g.width]]) {
     c2d.strokeStyle = style;
     c2d.lineWidth = width;
     tracePath(c2d, g);
@@ -92,7 +103,7 @@ export function drawStroke(c2d, stroke, box, { alpha = 1 } = {}) {
     c2d.strokeStyle = STROKE_HALO;
     c2d.lineWidth = g.headHalo;
     c2d.stroke();
-    c2d.fillStyle = STROKE_INK;
+    c2d.fillStyle = ink;
     c2d.fill();
   }
   c2d.restore();
@@ -105,7 +116,8 @@ export function strokeSvg(stroke, w, h, { className = "", id = "" } = {}) {
   const g = strokeGeometry(stroke, { x: 0, y: 0, w, h });
   if (!g) return "";
   const paint = (color, width) => `stroke="${color}" stroke-width="${fx(width)}" stroke-linecap="round" stroke-linejoin="round" fill="none"`;
-  const layers = [[STROKE_HALO, g.halo], [STROKE_INK, g.width]];
+  const ink = strokeInk(stroke);
+  const layers = [[STROKE_HALO, g.halo], [ink, g.width]];
   let body;
   if (g.tool === "rect") {
     body = layers.map(([c, sw]) => `<rect x="${fx(g.x)}" y="${fx(g.y)}" width="${fx(g.w)}" height="${fx(g.h)}" rx="${fx(g.r)}" ${paint(c, sw)}/>`).join("");
@@ -115,7 +127,7 @@ export function strokeSvg(stroke, w, h, { className = "", id = "" } = {}) {
     body = layers.map(([c, sw]) => `<path d="${d}" ${paint(c, sw)}/>`).join("");
     if (g.head) {
       const pts = g.head.map(([x, y]) => `${fx(x)},${fx(y)}`).join(" ");
-      body += `<polygon points="${pts}" fill="${STROKE_INK}" stroke="${STROKE_HALO}" stroke-width="${fx(g.headHalo)}" stroke-linejoin="round" paint-order="stroke"/>`;
+      body += `<polygon points="${pts}" fill="${ink}" stroke="${STROKE_HALO}" stroke-width="${fx(g.headHalo)}" stroke-linejoin="round" paint-order="stroke"/>`;
     }
   }
   return `<g${className ? ` class="${className}"` : ""}${id ? ` data-stroke-id="${id}"` : ""}>${body}</g>`;

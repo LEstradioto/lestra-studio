@@ -35,8 +35,10 @@ export function nerdMetrics(item) {
   const after = size(item?.dimensions?.after);
   if (before || after) add(tr("metricSize"), before && after && before !== after ? `${before} → ${after}` : after || before);
 
-  if (bands?.bands?.length) {
-    const anchored = bands.bands.filter((b) => ["matched", "anchored"].includes(String(b?.type ?? b?.kind))).length;
+  if (bands?.bands?.length || (bands?.deferred && Number(bands?.bandCount) > 0)) {
+    const anchored = Array.isArray(bands.bands)
+      ? bands.bands.filter((b) => ["matched", "anchored"].includes(String(b?.type ?? b?.kind))).length
+      : Number(bands.anchoredCount || 0);
     const dy = Math.round(num(bands.totalDeltaY ?? bands.netDeltaHeight) || 0);
     add(tr("metricBands"), `${tr("metricAnchored", { value: anchored })} · ΔY ${dy > 0 ? "+" : ""}${dy}px`);
   }

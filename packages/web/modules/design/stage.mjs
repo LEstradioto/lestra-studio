@@ -3,12 +3,123 @@ import { renderAll } from "../../core/runtime.mjs";
 import { getInspector, setGroupMembersOpen, setDrawer, stopAutoPanic } from "./controls.mjs";
 import { t as tr } from "../../core/i18n.mjs";
 // The inspector stage: syncing <eyeball-inspector> from the model, pin pulses, preloading and the recorder context.
-import { announce, currentProject, esc, runtime, ui } from "../../core/context.mjs";
+import { announce, currentProject, esc, projPath, req, runtime, toast, ui } from "../../core/context.mjs";
 import { drawContained } from "../../ui/strokes.mjs";
 import {
   PREV_ROUND_SLOT, activeAnchorId, activeViewedVariant, assetUrl, buildInspectorItemPayload, designModel,
-  itemVersionToken, prevRoundLabelFor,
+  invalidateEvalSignalCache, itemVersionToken, prevRoundLabelFor,
 } from "./model.mjs";
+
+const ITEM_DETAIL_CACHE_MAX = 32;
+const itemDetailCache = new Map();
+const itemDetailInFlight = new Map();
+
+function itemBandsSig(item) {
+  if (!item) return "";
+  const own = item.bands?.detailHash || (Array.isArray(item.bands?.bands) ? `full:${item.bands.bands.length}` : "");
+  const vars = Array.isArray(item.variants)
+    ? item.variants.map((v) => `${v.id}:${v?.bands?.detailHash || ""}`).join(",")
+    : "";
+  return `${own}|${vars}`;
+}
+
+function detailCacheKey(proj, bundle, item) {
+  return `${proj.id}::${bundle.id}::${item.id}::${item.pairHash || ""}::${itemBandsSig(item)}`;
+}
+
+function itemNeedsBandsHydration(item) {
+  if (!item) return false;
+  if (item.bands?.deferred && !Array.isArray(item.bands.bands)) return true;
+  if (Array.isArray(item.variants)) {
+    return item.variants.some((v) => v?.bands?.deferred && !Array.isArray(v.bands.bands));
+  }
+  return false;
+}
+
+function attachItemDetail(item, detail) {
+  if (!item || !detail) return false;
+  let changed = false;
+  if (detail.bands && (!item.bands || item.bands.deferred)) {
+    const prevHash = item.bands?.detailHash;
+    item.bands = prevHash ? { ...detail.bands, detailHash: prevHash } : detail.bands;
+    changed = true;
+  }
+  if (Array.isArray(detail.variants) && Array.isArray(item.variants)) {
+    const byId = new Map(detail.variants.map((v) => [v.id, v]));
+    for (const v of item.variants) {
+      const dv = byId.get(v.id);
+      if (dv?.bands && (!v.bands || v.bands.deferred)) {
+        const prevHash = v.bands?.detailHash;
+        v.bands = prevHash ? { ...dv.bands, detailHash: prevHash } : dv.bands;
+        changed = true;
+      }
+    }
+  }
+  if (changed) invalidateEvalSignalCache(item);
+  return changed;
+}
+
+export function ensureActiveItemDetailHydrated({ attempt = 0 } = {}) {
+  const proj = currentProject();
+  if (!proj || ui.mode !== "design") return;
+  const m = designModel(proj);
+  const { bundle, item } = m;
+  if (!bundle || !item || item.isTechnicalPolish || !itemNeedsBandsHydration(item)) return;
+  const key = detailCacheKey(proj, bundle, item);
+  const cached = itemDetailCache.get(key);
+  if (cached) {
+    if (attachItemDetail(item, cached)) syncInspectorFromModel({ resetCamera: false });
+    return;
+  }
+  if (itemDetailInFlight.has(key)) return;
+  const projId = proj.id;
+  const bundleId = bundle.id;
+  const itemId = item.id;
+  const pairHash = item.pairHash || "";
+  const bandsSig = itemBandsSig(item);
+  const url = projPath(proj, `/bundles/${encodeURIComponent(bundleId)}/items/${encodeURIComponent(itemId)}/detail`);
+  const isStillCurrentTarget = () => {
+    const curProj = currentProject();
+    if (!curProj || curProj.id !== projId || ui.mode !== "design") return false;
+    const curM = designModel(curProj);
+    return curM.bundle?.id === bundleId && curM.item?.id === itemId && itemBandsSig(curM.item) === bandsSig;
+  };
+  const promise = req(url)
+    .then((detail) => {
+      if (!detail?.ok) throw new Error("Failed to load alignment detail");
+      if (itemDetailCache.size >= ITEM_DETAIL_CACHE_MAX) {
+        itemDetailCache.delete(itemDetailCache.keys().next().value);
+      }
+      itemDetailCache.set(key, detail);
+      const liveProj = (ui.state?.projects || []).find((p) => p.id === projId);
+      const liveBundle = liveProj?.bundles?.find((b) => b.id === bundleId);
+      const liveItem = liveBundle?.items?.find((i) => i.id === itemId);
+      if (liveItem && (liveItem.pairHash || "") === pairHash && itemBandsSig(liveItem) === bandsSig) {
+        attachItemDetail(liveItem, detail);
+      }
+      if (isStillCurrentTarget()) {
+        syncInspectorFromModel({ resetCamera: false });
+      }
+    })
+    .catch(() => {
+      if (!isStillCurrentTarget() || !ui.bands) return;
+      if (attempt < 1) {
+        setTimeout(() => {
+          if (isStillCurrentTarget() && ui.bands) {
+            ensureActiveItemDetailHydrated({ attempt: attempt + 1 });
+          }
+        }, 600);
+        return;
+      }
+      ui.bands = false;
+      getInspector()?.setState?.({ bands: false }, "bands-error");
+      toast(tr("noAlignmentDataForThisItem"));
+    })
+    .finally(() => {
+      if (itemDetailInFlight.get(key) === promise) itemDetailInFlight.delete(key);
+    });
+  itemDetailInFlight.set(key, promise);
+}
 
 export function renderInspectorFallback() {
   const host = document.getElementById("stageHost");
@@ -202,27 +313,35 @@ export function preloadNeighbors(proj, m) {
     if (u && !urls.includes(u)) urls.push(u);
   };
   const primaryRel = (it) => it?.variants?.[0]?.afterImage || it?.afterImage || it?.beforeImage || "";
-  // Active item's secondary layers first so Space/flip and ↑/↓ variants switch in the same frame
+  // Active item's secondary layers first so Space/flip and ↑/↓ variants switch in the same frame.
+  // Skip previousRoundImage unless the user actively chose the previous-round comparison anchor.
   if (m.item && !m.item.isTechnicalPolish) {
     const v = itemVersionToken(m.item);
     const curPrimary = primaryRel(m.item);
-    const curSecondary = [m.item.beforeImage, m.item.previousRoundImage, m.item.diffImage, ...(m.item.variants || []).map((vr) => vr.afterImage)];
+    const includePrevRound = activeAnchorId(m.item, proj, m.bundle) === PREV_ROUND_SLOT;
+    const curSecondary = [
+      m.item.beforeImage,
+      ...(includePrevRound ? [m.item.previousRoundImage] : []),
+      m.item.diffImage,
+      ...(m.item.variants || []).map((vr) => vr.afterImage),
+    ];
     curSecondary.filter((rel) => rel && rel !== curPrimary).forEach((rel) => pushUnique(assetUrl(proj, m.bundle, rel, { v })));
   }
-  // Priority order for sequential review: +1 (next), +2 (next+1), then -1 (prev)
-  const neighbors = [m.items[ui.designIdx + 1], m.items[ui.designIdx + 2], m.items[ui.designIdx - 1]].filter((nb) => nb && !nb.isTechnicalPolish);
-  for (const nb of neighbors) {
-    const v = itemVersionToken(nb);
-    const mainRel = primaryRel(nb);
-    if (mainRel) pushUnique(assetUrl(proj, m.bundle, mainRel, { v }));
-  }
-  // Also warm +1's comparison anchor so stepping into a paired diff flips cleanly
+  // Priority order for sequential review: +1 (after + before), +2 (after), then -1 (after)
   const nextItem = m.items[ui.designIdx + 1];
   if (nextItem && !nextItem.isTechnicalPolish) {
     const v = itemVersionToken(nextItem);
-    [nextItem.beforeImage, nextItem.previousRoundImage, nextItem.diffImage].filter(Boolean).forEach((rel) => {
-      pushUnique(assetUrl(proj, m.bundle, rel, { v }));
-    });
+    const mainRel = primaryRel(nextItem);
+    if (mainRel) pushUnique(assetUrl(proj, m.bundle, mainRel, { v }));
+    if (nextItem.beforeImage && nextItem.beforeImage !== mainRel) {
+      pushUnique(assetUrl(proj, m.bundle, nextItem.beforeImage, { v }));
+    }
+  }
+  for (const nb of [m.items[ui.designIdx + 2], m.items[ui.designIdx - 1]]) {
+    if (!nb || nb.isTechnicalPolish) continue;
+    const v = itemVersionToken(nb);
+    const mainRel = primaryRel(nb);
+    if (mainRel) pushUnique(assetUrl(proj, m.bundle, mainRel, { v }));
   }
   const insp = getInspector();
   if (insp && typeof insp.preloadUrls === "function") {
@@ -243,6 +362,11 @@ export function syncInspectorFromModel({ resetCamera = true } = {}) {
   if (!insp || typeof insp.setItem !== "function" || !m.item) return;
   if (ui.rec?.active) insp.setAttribute("data-recording", "true");
   else insp.removeAttribute("data-recording");
+
+  if (m.bundle && m.item && !m.item.isTechnicalPolish && itemNeedsBandsHydration(m.item)) {
+    const cached = itemDetailCache.get(detailCacheKey(proj, m.bundle, m.item));
+    if (cached) attachItemDetail(m.item, cached);
+  }
 
   const prevPayloadId = insp._item?.id || null;
   const payload = buildInspectorItemPayload(proj, m);
@@ -275,6 +399,9 @@ export function syncInspectorFromModel({ resetCamera = true } = {}) {
   if (itemChanged) {
     ui.bands = Boolean(st.bands);
     ui.zoom = st.zoom || 1;
+  }
+  if (ui.bands && itemNeedsBandsHydration(m.item)) {
+    ensureActiveItemDetailHydrated();
   }
   preloadNeighbors(proj, m);
   document.dispatchEvent(new Event("studio-inspector-sync"));

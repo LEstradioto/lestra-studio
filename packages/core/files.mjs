@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-function lockOwnerExited(lockPath) {
+function lockOwnerExited(lockPath, expire) {
   const ageMs = Date.now() - fs.statSync(lockPath).mtimeMs;
-  if (ageMs > 60000) return true;
+  if (expire && ageMs > 60000) return true;
   const pid = Number(fs.readFileSync(lockPath, "utf8"));
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return ageMs > 5000;
@@ -17,34 +17,44 @@ function lockOwnerExited(lockPath) {
   }
 }
 
-export function withProjectFileLock(lockPath, fn) {
+export function withProjectFileLock(lockPath, fn, { failFast = false } = {}) {
   let fd = null;
   const start = Date.now();
   while (fd === null) {
     try {
-      fd = fs.openSync(lockPath, "wx");
+      fd = fs.openSync(lockPath, "wx", 0o600);
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
       try {
-        if (lockOwnerExited(lockPath)) {
+        if (lockOwnerExited(lockPath, !failFast)) {
           fs.unlinkSync(lockPath);
           continue;
         }
       } catch (readErr) {
         if (readErr.code !== "ENOENT") throw readErr;
       }
+      if (failFast) throw new Error("Another feedback turn is in progress");
       if (Date.now() - start > 3000) {
         throw new Error(`Timed out acquiring ${path.basename(lockPath)}`);
       }
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
     }
   }
-  try {
-    fs.writeFileSync(fd, String(process.pid));
-    return fn();
-  } finally {
+  function release() {
     try { fs.closeSync(fd); } catch {}
     try { fs.unlinkSync(lockPath); } catch {}
+  }
+  try {
+    fs.writeFileSync(fd, String(process.pid));
+    const result = fn();
+    // Network deliveries hold their lock until settlement. Contenders must fail fast
+    // so a second request on the same event loop cannot block that settlement.
+    if (result instanceof Promise) return result.finally(release);
+    release();
+    return result;
+  } catch (err) {
+    release();
+    throw err;
   }
 }
 
@@ -89,10 +99,10 @@ export function readJsonSafe(filePath, fallback) {
   }
 }
 
-export function writeJsonAtomic(filePath, data) {
+export function writeJsonAtomic(filePath, data, { mode = 0o666 } = {}) {
   ensureDir(path.dirname(filePath));
   const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { flag: "wx", mode });
   fs.renameSync(tmp, filePath);
   return data;
 }

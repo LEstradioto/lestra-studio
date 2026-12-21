@@ -13,7 +13,8 @@ import { reelLiveNote } from "./live-note.mjs";
 
 let frameAnnSession = null;
 
-function drawFrameTimestampPill(c2d, w, h, timeText) {
+/** Burn the `@time` pill into the lower-left corner of an exported frame. */
+export function drawFrameTimestampPill(c2d, w, h, timeText) {
   if (!timeText) return;
   const label = `@${timeText}`;
   const minDim = Math.min(w, h);

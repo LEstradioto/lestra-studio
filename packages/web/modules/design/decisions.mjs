@@ -1,7 +1,7 @@
 import { setDrawer } from "./controls.mjs";
 import { arenaHideElimByKey, arenaOptimisticByKey, itemArenaState, variantDisplayLabel, itemScopeKey } from "./arena-state.mjs";
 import { isRegression } from "../../core/buckets.mjs";
-import { applyState, refreshState, renderAll } from "../../core/runtime.mjs";
+import { applyResultState, applyState, refreshState, renderAll } from "../../core/runtime.mjs";
 import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
 // Design decisions: comment autosave, approve/adjust/reject, undo of each, and voice dictation into the comment.
 /* ───────── Auto-save real-time + Undo (⌘Z) + sync de rascunhos locais ───────── */
@@ -19,6 +19,33 @@ import { resetItemState, syncInspectorFromModel } from "./stage.mjs";
 const designAutoSaveTimers = new Map();
 
 const designSaveSeq = new Map();
+
+const decisionInFlight = new Set();
+
+function setDecisionBusy(status, busy) {
+  const sels = status === "needs_changes"
+    ? ["#btnAdjust", "#btnFsAdjust"]
+    : [`#designDock [data-dec="${status}"]`, `#interactiveFsPill [data-dec="${status}"]`];
+  for (const sel of sels) {
+    document.querySelectorAll(sel).forEach((btn) => {
+      if (busy) btn.setAttribute("aria-busy", "true");
+      else btn.removeAttribute("aria-busy");
+    });
+  }
+}
+
+function isNewerOrEqualState(nextState) {
+  if (!nextState || typeof nextState !== "object") return false;
+  for (const ref of [ui.state, ui.pendingState]) {
+    if (!ref || typeof ref !== "object") continue;
+    if (ref.serverInstanceId && nextState.serverInstanceId === ref.serverInstanceId &&
+        Number.isFinite(ref.stateSeq) && Number.isFinite(nextState.stateSeq) &&
+        nextState.stateSeq < ref.stateSeq) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function setDesignSaveIndicator(mode, label) {
   const el = document.getElementById("designSaveState");
@@ -118,7 +145,7 @@ export async function flushDesignCommentAutoSave(proj, bundle, item, { keepalive
       clearDraft(draftKey);
       if (pinRes?.state) {
         applyState(pinRes.state, { force: true });
-      } else if (res?.state) {
+      } else if (res?.state && isNewerOrEqualState(res.state)) {
         ui.state = res.state;
         runtime.lastAppliedRevision = res.state.revision || "";
         if (ui.pendingState && ui.pendingState.revision === res.state.revision) {
@@ -333,7 +360,7 @@ export async function syncPendingDesignDraftsToServer() {
       item.comment = text;
       registerDraftBaseline(key, text);
       clearDraft(key);
-      if (res?.state) {
+      if (res?.state && isNewerOrEqualState(res.state)) {
         ui.state = res.state;
         runtime.lastAppliedRevision = res.state.revision || "";
       }
@@ -355,31 +382,44 @@ export async function decide(status, {
   const m = designModel(proj);
   const { bundle, item, evalSignal } = m;
   if (!bundle || !item) return;
+  const clickedStatus = status;
   if (item.isTechnicalPolish) {
     if (status === "approved" || status === "pending") {
-      const approved = status === "approved" ? !bundle.technicalPolishApproved : false;
-      pushDesignUndo({
-        kind: "decision",
-        isTechnicalPolish: true,
-        projectId: proj.id,
-        bundleId: bundle.id,
-        itemId: "__technical_polish__",
-        prevApproved: Boolean(bundle.technicalPolishApproved),
-      });
-      await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", { itemId: "__technical_polish__", approved });
-      const msg = approved ? tr("technicalPolishApproved") : tr("technicalPolishReopened");
-      toast(msg);
-      announce(msg, { immediate: true });
-      await refreshState(() => {
-        const idx = designModel(currentProject()).items.findIndex((i) => i.id === "__technical_polish__");
-        if (idx >= 0) ui.designIdx = idx;
-      });
+      const lockKey = `${proj.id}::${bundle.id}::__technical_polish__`;
+      if (decisionInFlight.has(lockKey)) return;
+      decisionInFlight.add(lockKey);
+      setDecisionBusy(clickedStatus, true);
+      try {
+        const approved = status === "approved" ? !bundle.technicalPolishApproved : false;
+        pushDesignUndo({
+          kind: "decision",
+          isTechnicalPolish: true,
+          projectId: proj.id,
+          bundleId: bundle.id,
+          itemId: "__technical_polish__",
+          prevApproved: Boolean(bundle.technicalPolishApproved),
+        });
+        const res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", { itemId: "__technical_polish__", approved });
+        const msg = approved ? tr("technicalPolishApproved") : tr("technicalPolishReopened");
+        toast(msg);
+        announce(msg, { immediate: true });
+        await applyResultState(res, {
+          beforeRender: () => {
+            const idx = designModel(currentProject()).items.findIndex((i) => i.id === "__technical_polish__");
+            if (idx >= 0) ui.designIdx = idx;
+          },
+        });
+      } finally {
+        decisionInFlight.delete(lockKey);
+        setDecisionBusy(clickedStatus, false);
+      }
     } else {
       toast(tr("technicalPolishSupportsApproveAOrReopen"));
     }
     return;
   }
   const scopeKey = itemScopeKey(proj, bundle, item);
+  if (decisionInFlight.has(scopeKey)) return;
   clearTimeout(designAutoSaveTimers.get(scopeKey));
   designAutoSaveTimers.delete(scopeKey);
   const draftKey = `design:${scopeKey}`;
@@ -481,72 +521,84 @@ export async function decide(status, {
     ui.pinnedInFilter.design = { projId: proj.id, bundleId: bundle.id, itemId: item.id };
   }
 
+  decisionInFlight.add(scopeKey);
+  setDecisionBusy(clickedStatus, true);
   let res;
+  let finalRes;
   try {
-    res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
-  } catch (err) {
-    ui.pinnedInFilter.design = prevPin;
-    if (err?.status === 409) {
-      if (silentConflict) {
-        await refreshState(null, { force: !ui.recording });
+    try {
+      res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
+    } catch (err) {
+      ui.pinnedInFilter.design = prevPin;
+      if (err?.status === 409) {
+        if (silentConflict) {
+          await refreshState(null, { force: !ui.recording });
+          return;
+        }
+        const conflictMsg = err?.code === "INVALID_CAPTURE"
+          ? tr("invalidCaptureBeforeApproval")
+          : err?.code === "STALE_ITEM"
+            ? tr("staleItemOnDecision")
+            : tr("staleItemOnDecision");
+        toast(conflictMsg);
+        announce(conflictMsg, { immediate: true });
+        await refreshState(null, { force: true });
         return;
       }
-      const conflictMsg = err?.code === "INVALID_CAPTURE"
-        ? tr("invalidCaptureBeforeApproval")
-        : err?.code === "STALE_ITEM"
-          ? tr("staleItemOnDecision")
-          : tr("staleItemOnDecision");
-      toast(conflictMsg);
-      announce(conflictMsg, { immediate: true });
-      await refreshState();
-      return;
+      throw err;
     }
-    throw err;
-  }
 
-  if (arena?.noneChosen && status !== "rejected") {
-    const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
-    const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
-    const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
-    if (nextItem?.arena && typeof nextItem.arena === "object") {
-      arenaOptimisticByKey.delete(scopeKey);
-    } else {
-      const prevOpt = arenaOptimisticByKey.get(scopeKey) || {};
-      arenaOptimisticByKey.set(scopeKey, { ...prevOpt, noneChosen: false });
+    if (arena?.noneChosen && status !== "rejected") {
+      const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
+      const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
+      const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
+      if (nextItem?.arena && typeof nextItem.arena === "object") {
+        arenaOptimisticByKey.delete(scopeKey);
+      } else {
+        const prevOpt = arenaOptimisticByKey.get(scopeKey) || {};
+        arenaOptimisticByKey.set(scopeKey, { ...prevOpt, noneChosen: false });
+      }
     }
-  }
 
-  if (advance) {
-    ui.pinnedInFilter.design = null;
-  }
-  pushDesignUndo(undoEntry);
-  if (!preservePendingPin && ui.pendingPin && text.trim()) {
-    await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
-  }
-  if (!preserveDraft) clearDraft(draftKey);
-  if (advance) resetItemState();
-  else if (!preservePendingPin) ui.pendingPin = null;
+    if (advance) {
+      ui.pinnedInFilter.design = null;
+    }
+    pushDesignUndo(undoEntry);
+    finalRes = res;
+    if (!preservePendingPin && ui.pendingPin && text.trim()) {
+      const pinRes = await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
+      if (pinRes?.state) finalRes = pinRes;
+    }
+    if (!preserveDraft) clearDraft(draftKey);
+    if (advance) resetItemState();
+    else if (!preservePendingPin) ui.pendingPin = null;
 
-  let msg = STATUS_LABEL[status] || status;
-  if (status === "approved" && approvedLabel) {
-    msg = evalSignal?.alertsCount > 0
-      ? tr("approvedAlert", { approvedLabel, second: evalSignal.alertsCount, third: evalSignal.alertsCount > 1 ? "s" : "" })
-      : tr("approvedVariant", { approvedLabel });
-  } else if (status === "approved" && evalSignal?.alertsCount > 0) {
-    msg = tr("approvedWithAlert", { first: evalSignal.alertsCount, second: evalSignal.alertsCount > 1 ? "s" : "" });
-  }
-  if (!quiet || (status === "approved" && (evalSignal?.alertsCount > 0 || Boolean(approvedLabel))) || status === "rejected") {
-    toast(status === "rejected" ? tr("rejectedZToUndo") : msg);
-  }
-  announce(msg, { immediate: true });
+    let msg = STATUS_LABEL[status] || status;
+    if (status === "approved" && approvedLabel) {
+      msg = evalSignal?.alertsCount > 0
+        ? tr("approvedAlert", { approvedLabel, second: evalSignal.alertsCount, third: evalSignal.alertsCount > 1 ? "s" : "" })
+        : tr("approvedVariant", { approvedLabel });
+    } else if (status === "approved" && evalSignal?.alertsCount > 0) {
+      msg = tr("approvedWithAlert", { first: evalSignal.alertsCount, second: evalSignal.alertsCount > 1 ? "s" : "" });
+    }
+    if (!quiet || (status === "approved" && (evalSignal?.alertsCount > 0 || Boolean(approvedLabel))) || status === "rejected") {
+      toast(status === "rejected" ? tr("rejectedZToUndo") : msg);
+    }
+    announce(msg, { immediate: true });
 
-  await refreshState(() => {
-    const { items } = designModel(currentProject());
-    const idx = nextId ? items.findIndex((i) => i.id === nextId) : -1;
-    if (idx >= 0) ui.designIdx = idx;
-    // Deciding the last diff of a regression run opens its new captures; start those from the top.
-    else if (advance && isRegression(bundle) && !items.some((i) => i.id === item.id)) ui.designIdx = 0;
-  });
+    await applyResultState(finalRes, {
+      beforeRender: () => {
+        const { items } = designModel(currentProject());
+        const idx = nextId ? items.findIndex((i) => i.id === nextId) : -1;
+        if (idx >= 0) ui.designIdx = idx;
+        // Deciding the last diff of a regression run opens its new captures; start those from the top.
+        else if (advance && isRegression(bundle) && !items.some((i) => i.id === item.id)) ui.designIdx = 0;
+      },
+    });
+  } finally {
+    decisionInFlight.delete(scopeKey);
+    setDecisionBusy(clickedStatus, false);
+  }
   if (advanceInQueue) {
     stepUpdatesQueue(1);
     return;
@@ -583,6 +635,7 @@ export async function decideNone() {
   const { bundle, item } = m || {};
   if (!bundle || !item || item.isTechnicalPolish || (item.variants?.length || 0) < 2) return;
   const scopeKey = itemScopeKey(proj, bundle, item);
+  if (decisionInFlight.has(scopeKey)) return;
   clearTimeout(designAutoSaveTimers.get(scopeKey));
   designAutoSaveTimers.delete(scopeKey);
   const draftKey = `design:${scopeKey}`;
@@ -632,45 +685,55 @@ export async function decideNone() {
     noneChosen: true,
   });
 
+  decisionInFlight.add(scopeKey);
   let res;
+  let finalRes;
   try {
-    res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
-  } catch (err) {
-    ui.pinnedInFilter.design = prevPin;
-    if (prevOpt === undefined) arenaOptimisticByKey.delete(scopeKey);
-    else arenaOptimisticByKey.set(scopeKey, prevOpt);
-    if (err?.status === 409) {
-      const conflictMsg = tr("staleItemOnDecision");
-      toast(conflictMsg);
-      announce(conflictMsg, { immediate: true });
-      await refreshState();
-      return;
+    try {
+      res = await send(projPath(proj, `/bundles/${encodeURIComponent(bundle.id)}/decision`), "POST", payload);
+    } catch (err) {
+      ui.pinnedInFilter.design = prevPin;
+      if (prevOpt === undefined) arenaOptimisticByKey.delete(scopeKey);
+      else arenaOptimisticByKey.set(scopeKey, prevOpt);
+      if (err?.status === 409) {
+        const conflictMsg = tr("staleItemOnDecision");
+        toast(conflictMsg);
+        announce(conflictMsg, { immediate: true });
+        await refreshState(null, { force: true });
+        return;
+      }
+      throw err;
     }
-    throw err;
+
+    const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
+    const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
+    const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
+    if (nextItem?.arena && typeof nextItem.arena === "object") {
+      arenaOptimisticByKey.delete(scopeKey);
+    }
+
+    pushDesignUndo(undoEntry);
+    finalRes = res;
+    if (ui.pendingPin && text.trim()) {
+      const pinRes = await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
+      if (pinRes?.state) finalRes = pinRes;
+    }
+    clearDraft(draftKey);
+    ui.pendingPin = null;
+
+    const msg = tr("noProposalSelectedZToUndo");
+    toast(msg);
+    announce(tr("noProposalSelected"), { immediate: true });
+
+    await applyResultState(finalRes, {
+      beforeRender: () => {
+        const idx = designModel(currentProject()).items.findIndex((i) => i.id === item.id);
+        if (idx >= 0) ui.designIdx = idx;
+      },
+    });
+  } finally {
+    decisionInFlight.delete(scopeKey);
   }
-
-  const nextProj = (res?.state?.projects || []).find((p) => p.id === proj.id);
-  const nextBundle = nextProj?.bundles?.find((b) => b.id === bundle.id);
-  const nextItem = nextBundle?.items?.find((i) => i.id === item.id);
-  if (nextItem?.arena && typeof nextItem.arena === "object") {
-    arenaOptimisticByKey.delete(scopeKey);
-  }
-
-  pushDesignUndo(undoEntry);
-  if (ui.pendingPin && text.trim()) {
-    await send(projPath(proj, "/annotations"), "POST", { targetType: "bundle_item", targetId: item.id, bundleId: bundle.id, text, pin: ui.pendingPin });
-  }
-  clearDraft(draftKey);
-  ui.pendingPin = null;
-
-  const msg = tr("noProposalSelectedZToUndo");
-  toast(msg);
-  announce(tr("noProposalSelected"), { immediate: true });
-
-  await refreshState(() => {
-    const idx = designModel(currentProject()).items.findIndex((i) => i.id === item.id);
-    if (idx >= 0) ui.designIdx = idx;
-  });
 }
 
 function findDesignTarget(state, projId, bundleId, itemId) {

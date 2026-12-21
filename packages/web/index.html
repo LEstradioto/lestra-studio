@@ -22,6 +22,8 @@
     </div>
     <nav id="modeTabs" class="modes" data-i18n-aria-label="modes" aria-label="Modes"></nav>
     <div class="right">
+      <div id="viewLensToggle" class="lens-toggle" role="group" hidden></div>
+      <button id="btnGlobalFeedbackReady" class="fr-btn" type="button" hidden aria-haspopup="dialog" aria-controls="feedbackReadyModal"></button>
       <button id="btnSys" class="sys-btn" type="button" data-i18n-tip="connectionAndUpdates" data-tip="Connection and updates" data-i18n-aria-label="connectionAndUpdates" aria-label="Connection and updates" aria-haspopup="dialog" aria-expanded="false"><span id="sseDot" class="live" aria-hidden="true"></span><span id="sysVerLabel" class="sys-ver-lbl" data-i18n="system">System</span></button>
       <button id="btnTheme" class="icon-btn" type="button" data-i18n-tip="lightDarkTheme" data-tip="Light / dark theme" data-i18n-aria-label="toggleTheme" aria-label="Toggle theme"></button>
     </div>
@@ -33,6 +35,7 @@
 <div id="mobileProjPop" class="mob-proj-pop" role="listbox" data-i18n-aria-label="selectProject" aria-label="Select project"></div>
 <div id="sysPop" class="pop sys-pop" role="dialog" data-i18n-aria-label="systemConnectionAndUpdates" aria-label="System, connection and updates"></div>
 
+<dialog id="feedbackReadyModal" aria-labelledby="frTitle"></dialog>
 <div id="newTextModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="ntTitle">
   <div class="modal-card" style="width:min(540px,100%)">
     <h3 id="ntTitle" data-i18n="newTextForVoiceReview">New text for voice review</h3>

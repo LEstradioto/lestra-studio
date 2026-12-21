@@ -5,25 +5,28 @@ import {
 } from "../core/projects.mjs";
 import { setReelSeen, updateReelStatus, upsertReel } from "../core/reels.mjs";
 import {
-  archiveBundle, cleanupProjectBundles, listArchivedBundles, saveBundleDecision,
+  archiveBundle, cleanupProjectBundles, listArchivedBundles, loadBundleItemDetail, saveBundleDecision,
   saveBundleGroupDecision, saveBundleBatchDecision, setBundleItemSeen, setBundleLifecycle, unarchiveBundle
 } from "../core/bundles.mjs";
-import { addAnnotation, deleteAnnotation, resolveAnnotation, saveAnnotationAudio } from "../core/annotations.mjs";
+import { addAnnotation, deleteAnnotation, restoreDeletedAnnotation, resolveAnnotation, saveAnnotationAudio } from "../core/annotations.mjs";
 import { createRecording, deleteRecording, getRecording, listRecordings, patchRecording } from "../core/recordings.mjs";
 import { getProjectHistory, recordProjectActivity, restoreHistoryItem } from "../core/history.mjs";
 import { settleProject } from "../core/settle.mjs";
 import { cleanupResolvedTexts, deleteText, setTextLifecycle, setTextSeen, updateTextDecision, upsertText } from "../core/texts.mjs";
 import { applyReframe, generateReframe, undoReframe } from "../core/reframe.mjs";
+import { loadCanvasLayout, patchCanvasLayout } from "../core/canvas-layout.mjs";
 import { sendJson, readJsonBody, readBody } from "./http.mjs";
 import { audioExtFromMime } from "./stt.mjs";
 import {
   checkpointRecordingRoute, finalizeRecordingRoute, uploadRecording, uploadRecordingChunk,
 } from "./upload.mjs";
 import { notifyAgent } from "./notify.mjs";
+import { deliveryRoute, feedbackReadyRoute } from "./reel-review.mjs";
 
 export async function projectRoute(req, res, url, projectId, sub, context) {
   const { projectsDir, config, reframeProvider, renderDraft, transcribeAudioBuffer, state } = context;
-  const { currentRecordingSettings, broadcast, renderingJobs, buildFullState } = state;
+  const { currentRecordingSettings, broadcast: broadcastAll, renderingJobs, buildFullState } = state;
+  const broadcast = (reason, opts = {}) => broadcastAll(reason, { projectId, ...opts });
   const proj = loadProject(projectId, projectsDir);
   if (!proj) return sendJson(res, 404, { error: `Project not found: ${projectId}` });
 
@@ -40,6 +43,14 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
   if (req.method === "POST" && sub === "/history/restore") {
     const restored = restoreHistoryItem(projectId, await readJsonBody(req), projectsDir);
     return sendJson(res, 200, { ok: true, restored, state: broadcast("history_restored") });
+  }
+  // Spatial Canvas: positions and board-only ink. Review data keeps its own routes.
+  if (sub === "/canvas-layout" && req.method === "GET") {
+    return sendJson(res, 200, { ok: true, layout: loadCanvasLayout(projectId, projectsDir) });
+  }
+  if (sub === "/canvas-layout" && req.method === "PATCH") {
+    const layout = patchCanvasLayout(projectId, await readJsonBody(req), projectsDir);
+    return sendJson(res, 200, { ok: true, layout, state: broadcast("canvas_layout_updated") });
   }
   if (req.method === "POST" && sub === "/seen") {
     const { targetType, targetId, bundleId, unread = false } = await readJsonBody(req);
@@ -119,6 +130,14 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
     const state = broadcast("reel_updated");
     return sendJson(res, 200, { ok: true, reel, state });
   }
+  const mReelReady = /^\/reels\/([^/]+)\/feedback-ready$/.exec(sub);
+  if (req.method === "POST" && mReelReady) {
+    return feedbackReadyRoute(res, projectId, decodeURIComponent(mReelReady[1]), await readJsonBody(req), context);
+  }
+  const mReelDelivery = /^\/reels\/([^/]+)\/delivery$/.exec(sub);
+  if (["GET", "HEAD"].includes(req.method) && mReelDelivery) {
+    return await deliveryRoute(req, res, url, projectId, decodeURIComponent(mReelDelivery[1]), context);
+  }
   const mReelRender = /^\/reels\/([^/]+)\/render-draft$/.exec(sub);
   if (req.method === "POST" && mReelRender) {
     const reelId = decodeURIComponent(mReelRender[1]);
@@ -147,6 +166,14 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
   if (req.method === "GET" && sub === "/bundles/archived") {
     const archived = listArchivedBundles(projectId, projectsDir).map(({ dir, ...rest }) => rest);
     return sendJson(res, 200, { ok: true, archived });
+  }
+  const mBundleItemDetail = /^\/bundles\/([^/]+)\/items\/([^/]+)\/detail$/.exec(sub);
+  if (req.method === "GET" && mBundleItemDetail) {
+    const bundleId = decodeURIComponent(mBundleItemDetail[1]);
+    const itemId = decodeURIComponent(mBundleItemDetail[2]);
+    const detail = loadBundleItemDetail(projectId, bundleId, itemId, projectsDir);
+    if (!detail) return sendJson(res, 404, { error: "Bundle item not found" });
+    return sendJson(res, 200, { ok: true, bundleId, ...detail });
   }
   const mBundleArchive = /^\/bundles\/([^/]+)\/archive$/.exec(sub);
   if (req.method === "POST" && mBundleArchive) {
@@ -279,6 +306,12 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
     const state = broadcast("annotation_added");
     return sendJson(res, 201, { ok: true, transcribed: stt.ok, annotation: ann, state });
   }
+  const restore = /^\/annotations\/([^/]+)\/restore$/.exec(sub);
+  if (req.method === "POST" && restore) {
+    const out = restoreDeletedAnnotation(projectId, decodeURIComponent(restore[1]), projectsDir);
+    const state = broadcast("annotation_restored");
+    return sendJson(res, 200, { ok: true, ...out, state });
+  }
   const mAnnPatch = /^\/annotations\/([^/]+)$/.exec(sub);
   if (req.method === "PATCH" && mAnnPatch) {
     const annId = decodeURIComponent(mAnnPatch[1]);
@@ -293,7 +326,7 @@ export async function projectRoute(req, res, url, projectId, sub, context) {
   }
   if (req.method === "DELETE" && mAnnPatch) {
     const annId = decodeURIComponent(mAnnPatch[1]);
-    const out = deleteAnnotation(projectId, annId, projectsDir);
+    const out = deleteAnnotation(projectId, annId, projectsDir, { strokeOnly: url.searchParams.has("strokeOnly") });
     activity("annotation_deleted", "Annotation deleted", { targetType: "annotation", targetId: annId });
     const state = broadcast("annotation_deleted");
     return sendJson(res, 200, { ok: true, ...out, state });

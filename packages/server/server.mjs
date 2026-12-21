@@ -7,12 +7,13 @@ import { PROJECTS_DIR, STUDIO_ROOT, loadStudioConfig, updateStudioLocalSettings 
 import { createProject, listProjects, resolveBrandLogoFile } from "../core/projects.mjs";
 import { resolveRenderFile } from "../core/reels.mjs";
 import { resolveBundleAssetPath } from "../core/bundles.mjs";
-import { resolveAnnotationAudioFile, resolveAnnotationFrameFile } from "../core/annotations.mjs";
+import { listAnnotations, resolveAnnotationAudioFile, resolveAnnotationFrameFile } from "../core/annotations.mjs";
 import { getRecordingMeta, refreshRecordingMediaPreferences, resolveRecordingFile } from "../core/recordings.mjs";
 import { applyStudioUpdate, getUpdateStatus, setUpdateChannel } from "../core/updater.mjs";
 import { normalizeConfig } from "../core/config.mjs";
 import { guardApiRequest, sendJson, readBody, readJsonBody, serveUiAsset, streamFileWithRanges, NO_CACHE } from "./http.mjs";
 import { createThumbnailer, isRasterImagePath } from "./thumbnails.mjs";
+import { buildGlobalFeedbackPreview, commitGlobalFeedbackTurn } from "./feedback-ready.mjs";
 import { createState } from "./state.mjs";
 import { transcribeAudioBuffer as transcribe } from "./stt.mjs";
 import { projectRoute } from "./routes.mjs";
@@ -46,7 +47,9 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
       if (frameMedia && ["GET", "HEAD"].includes(req.method)) {
         const [projectId, name] = frameMedia.slice(1).map(decodeURIComponent);
         const file = resolveAnnotationFrameFile(projectId, name, projectsDir);
-        if (!file) return sendJson(res, 404, { error: "Frame not found" });
+        if (!file || !listAnnotations(projectId, {}, projectsDir).some(row => row.frameFile === name)) {
+          return sendJson(res, 404, { error: "Frame not found" });
+        }
         return streamFileWithRanges(req, res, file, { allRanges: true });
       }
       const renderMedia = /^\/media\/([^/]+)\/renders\/(.*)$/.exec(rawPath);
@@ -54,6 +57,10 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
         const [projectId, rel] = renderMedia.slice(1).map(decodeURIComponent);
         const file = resolveRenderFile(projectId, rel, projectsDir);
         if (!file) return sendJson(res, 404, { error: "Render not found" });
+        if (/\.svg$/i.test(file)) {
+          res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+          res.setHeader("X-Content-Type-Options", "nosniff");
+        }
         return streamFileWithRanges(req, res, file, { allRanges: true });
       }
       const recordingMedia = /^\/media\/([^/]+)\/recordings\/([^/]+)\/(.*)$/.exec(rawPath);
@@ -136,8 +143,16 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
         return sendJson(res, 200, { ...result, state });
       }
 
+      if (req.method === "GET" && p === "/api/feedback-ready/preview") {
+        return sendJson(res, 200, { ok: true, preview: buildGlobalFeedbackPreview(projectsDir, config) });
+      }
+      if (req.method === "POST" && p === "/api/feedback-ready") {
+        const result = await commitGlobalFeedbackTurn(await readJsonBody(req), context);
+        const state = result.committed ? broadcast("feedback_ready") : buildFullState({ readOnly: result.dryRun });
+        return sendJson(res, 200, { ...result, state });
+      }
       if (req.method === "GET" && p === "/api/state") {
-        return sendJson(res, 200, buildFullState());
+        return state.sendState(req, res, url);
       }
       if (req.method === "GET" && p === "/api/events") return state.subscribe(req, res);
 
@@ -180,8 +195,11 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
         }
         const mAudio = /^\/media\/([^/]+)\/annotations-audio\/([^/]+)$/.exec(rawPath);
         if (mAudio) {
-          const file = resolveAnnotationAudioFile(decodeURIComponent(mAudio[1]), decodeURIComponent(mAudio[2]), projectsDir);
-          if (!file) return sendJson(res, 404, { error: "Audio not found" });
+          const [projectId, name] = mAudio.slice(1).map(decodeURIComponent);
+          const file = resolveAnnotationAudioFile(projectId, name, projectsDir);
+          if (!file || !listAnnotations(projectId, {}, projectsDir).some(row => row.audioFile === name)) {
+            return sendJson(res, 404, { error: "Audio not found" });
+          }
           return streamFileWithRanges(req, res, file);
         }
         const mBundleAsset = /^\/media\/([^/]+)\/bundles\/([^/]+)\/(.+)$/.exec(p);
@@ -218,6 +236,7 @@ export function createStudioServer({ projectsDir = PROJECTS_DIR, config = loadSt
 
       return sendJson(res, 404, { error: "Not found", path: p });
     } catch (err) {
+      if (res.headersSent || res.destroyed) return res.destroy();
       const status = Number(err?.statusCode) >= 400 && Number(err?.statusCode) < 600 ? Number(err.statusCode) : 400;
       return sendJson(res, status, { ...(status === 409 && { ok: false }), error: err.message || "Bad request", ...(err?.code ? { code: err.code } : {}) });
     }

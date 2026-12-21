@@ -9,6 +9,7 @@ import {
 import { saveSessionState } from "../core/deep-link.mjs";
 import { flushActiveDesignAutoSave } from "../modules/design/decisions.mjs";
 import { flushActiveReelNoteAutoSave, flushActiveVaTextNoteAutoSave } from "../modules/reels/live-note.mjs";
+import { canvasExperimentOn, setCanvasExperiment } from "../modules/canvas/lens.mjs";
 import { ic } from "../ui/icons.mjs";
 import { copyTextWithFeedback } from "../ui/markdown.mjs";
 import { setRecDefaultScopeLocal } from "../ui/recorder.mjs";
@@ -302,6 +303,12 @@ export function renderSysPop() {
           <span class="sys-switch-knob" aria-hidden="true"></span>
         </button>
       </div>
+      <div class="sys-row">
+        <span class="sys-row-lbl" id="sysCanvasLensLabel">${tr("canvasExperiment")}</span>
+        <button type="button" role="switch" aria-checked="${canvasExperimentOn()}" class="sys-switch ${canvasExperimentOn() ? "on" : ""}" id="btnSysCanvasLens" aria-labelledby="sysCanvasLensLabel">
+          <span class="sys-switch-knob" aria-hidden="true"></span>
+        </button>
+      </div>
     </div>
     <div class="sys-sec">
       <div class="sys-sec-head">
@@ -412,6 +419,16 @@ export function renderSysPop() {
     e.stopPropagation();
     applyDecisionFrame(!ui.decisionFrame);
     renderSysPop();
+  });
+  pop.querySelector("#btnSysCanvasLens")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const on = !canvasExperimentOn();
+    setCanvasExperiment(on);
+    // Turning the experiment off while on the board returns to Stage; turning it on only reveals the switch.
+    if (!on) ui.view = "stage";
+    renderAll();
+    renderSysPop();
+    toast(tr(on ? "canvasExperimentOn" : "canvasExperimentOff"));
   });
   pop.querySelectorAll("[data-sys-copy]").forEach((btn) => {
     btn.onclick = (e) => {

@@ -28,7 +28,7 @@ function sanitizeStatus(raw) {
 
 function normalizeDecisionEntry(raw) {
   if (typeof raw === "string") {
-    return { status: sanitizeStatus(raw), variant: "A", comment: "", updatedAt: null };
+    return { status: sanitizeStatus(raw), comment: "", updatedAt: null };
   }
   if (raw && typeof raw === "object") {
     return {
@@ -36,15 +36,15 @@ function normalizeDecisionEntry(raw) {
       ...(typeof raw.decisionHash === "string" && { decisionHash: raw.decisionHash }),
       ...(Number.isInteger(raw.decisionRound) && { decisionRound: raw.decisionRound }),
       ...(raw.arena && typeof raw.arena === "object" && !Array.isArray(raw.arena) && { arena: raw.arena }),
-      variant: raw.variant !== undefined && raw.variant !== null ? String(raw.variant) : "A",
+      ...(raw.variant != null && { variant: String(raw.variant) }),
       comment: typeof raw.comment === "string" ? raw.comment : typeof raw.note === "string" ? raw.note : "",
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : null,
     };
   }
-  return { status: "pending", variant: "A", comment: "", updatedAt: null };
+  return { status: "pending", comment: "", updatedAt: null };
 }
 
-function normalizeDecisionMap(raw) {
+function normalizeDecisionMap(raw, includeBatch = false) {
   if (!raw || typeof raw !== "object") {
     return { updatedAt: null, decisions: Object.create(null), technicalPolishApproved: false, technicalPolishUpdatedAt: null };
   }
@@ -68,6 +68,7 @@ function normalizeDecisionMap(raw) {
         ? fileUpdatedAt
         : null;
     return {
+      ...(includeBatch && Array.isArray(raw.batchHistory) && { batchHistory: raw.batchHistory.slice(-50) }),
       updatedAt: fileUpdatedAt,
       decisions,
       technicalPolishApproved: Boolean(raw.technicalPolishApproved),
@@ -102,14 +103,14 @@ export function readBundleDecisions(bDir) {
     return normalizeDecisionMap(null);
   }
   if (hasOpen && !hasLegacy) {
-    return normalizeDecisionMap(readJsonSafe(openPath, null));
+    return normalizeDecisionMap(readJsonSafe(openPath, null), true);
   }
   if (!hasOpen && hasLegacy) {
     return normalizeDecisionMap(readJsonSafe(legacyPath, null));
   }
 
   // Merge both files, picking the fresher updatedAt per item (tie-break to open decisions.json)
-  const openState = normalizeDecisionMap(readJsonSafe(openPath, null));
+  const openState = normalizeDecisionMap(readJsonSafe(openPath, null), true);
   const legacyState = normalizeDecisionMap(readJsonSafe(legacyPath, null));
   const merged = legacyState.decisions;
 
@@ -143,6 +144,7 @@ export function readBundleDecisions(bDir) {
 
   return {
     updatedAt: preferOpen ? openState.updatedAt || legacyState.updatedAt : legacyState.updatedAt || openState.updatedAt,
+    ...(openState.batchHistory && { batchHistory: openState.batchHistory }),
     decisions: merged,
     technicalPolishApproved,
     technicalPolishUpdatedAt,

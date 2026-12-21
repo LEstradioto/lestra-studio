@@ -16,6 +16,8 @@ import {
 import { mergeAgentAssessment } from "../packages/core/bundles-schema.mjs";
 import { getProjectHistory } from "../packages/core/history.mjs";
 import { listAnnotations, resolveAnnotation, resolveAnnotationFrameFile } from "../packages/core/annotations.mjs";
+import { readFeedbackTurns } from "../packages/core/feedback-turns.mjs";
+import { commitGlobalFeedbackTurn } from "../packages/server/feedback-ready.mjs";
 import { batchDecisions, feedbackRevision } from "../packages/core/feedback.mjs";
 import { recordingFeedback } from "../packages/core/recordings.mjs";
 import { settleProject } from "../packages/core/settle.mjs";
@@ -488,11 +490,42 @@ try {
       console.log("\nActivity");
       for (const row of history.activity) console.log(`- ${row.ts} · ${row.label} · ${row.targetId || ""}`);
     }
+  } else if (cmd === "feedback-ready") {
+    if (pos.length > 1 || Object.keys(flags).some(key => !["project", "dry-run", "note", "json"].includes(key))) {
+      throw new Error('Usage: lestra-studio feedback-ready [--project <id>] [--dry-run] [--note "..."] [--json]');
+    }
+    const result = await commitGlobalFeedbackTurn({
+      projectIds: flags.project === undefined ? undefined : [flags.project], dryRun: flags["dry-run"], note: flags.note,
+    });
+    if (flags.json) console.log(JSON.stringify(result, null, 2));
+    else {
+      console.log(result.preview.messageText || "No pending feedback.");
+      for (const r of result.results || []) console.log(r.projectId, r.error || (r.delivered ? "Sent" : "Saved for pull"));
+    }
+    if (!result.ok) process.exitCode = 1;
   } else if (cmd === "feedback") {
     const projectId = flags.project || pos[1];
-    if (!projectId) throw new Error("Usage: lestra-studio feedback --project <id> [--all] [--json]");
+    if (!projectId) throw new Error("Usage: lestra-studio feedback --project <id> [--ready] [--turn <turnId>] [--all] [--json]");
     const proj = loadProject(projectId);
     if (!proj) throw new Error(`Project not found: ${projectId}`);
+    const { turns } = readFeedbackTurns(projectId);
+    const latest = turns.at(-1);
+    const turn = turns.find(t => t.turnId === flags.turn);
+    if (flags.turn !== undefined && !turn) throw new Error("Feedback turn not found");
+    const revision = feedbackRevision(projectId);
+    const feedbackTurn = {
+      latestTurnId: latest?.turnId || null, committedAt: latest?.committedAt || null,
+      readyRevision: latest?.feedbackRevision || 0, hasUncommittedChanges: revision > (latest?.feedbackRevision || 0),
+      routes: latest?.routes || [],
+    };
+    const ready = flags.ready ? { ready: Boolean(latest), turnId: feedbackTurn.latestTurnId,
+      committedAt: feedbackTurn.committedAt, readyRevision: feedbackTurn.readyRevision } : {};
+    if (flags.ready && !latest) {
+      const empty = { project: projectId, feedbackRevision: revision, feedbackTurn, ...ready,
+        openAnnotations: [], reels: [], bundles: [], batchDecisions: [], texts: [], recordings: [] };
+      console.log(flags.json ? JSON.stringify(empty, null, 2) : "No feedback turn yet.");
+      process.exit(0);
+    }
     const annotations = listAnnotations(projectId, flags.all ? {} : { status: "open" });
     if (flags.json) {
       for (const a of annotations) {
@@ -519,10 +552,14 @@ try {
       round: t.round || 1, unread: t.unread, staleDecision: t.staleDecision ?? null,
     }));
     const recordings = recordingFeedback(projectId, { status: "open" });
-    const payload = { project: projectId, feedbackRevision: feedbackRevision(projectId), openAnnotations: annotations, reels, bundles, batchDecisions: bundles.flatMap(b => b.batchDecisions), texts, recordings };
+    const payload = { project: projectId, feedbackRevision: revision, feedbackTurn, ...ready, turn, openAnnotations: annotations, reels, bundles, batchDecisions: bundles.flatMap(b => b.batchDecisions), texts, recordings };
     if (flags.json) {
       console.log(JSON.stringify(payload, null, 2));
     } else {
+      if (turn || flags.ready) {
+        const selected = turn || latest;
+        console.log(selected.turnId + "\n" + (selected.messageText || [selected.summary, selected.note].filter(Boolean).join("\n")));
+      }
       console.log(`# Feedback · ${proj.name} (${projectId})`);
       for (const r of recordings) console.log(`Recording · ${r.title} · ${r.preferredAgentPath}`);
       console.log(`Open annotations: ${annotations.length}`);
@@ -580,7 +617,8 @@ try {
   lestra-studio render-draft --project <id> [--reel <reelId> | --all]
   lestra-studio recordings <project> [--json]
   lestra-studio history <project> [--json]
-  lestra-studio feedback --project <id> [--all] [--json]
+  lestra-studio feedback-ready [--project <id>] [--dry-run] [--note "..."] [--json]
+  lestra-studio feedback --project <id> [--ready] [--turn <turnId>] [--all] [--json]
   lestra-studio resolve --project <id> --annotation <annId> [--promote]
   lestra-studio export-share --project <id>`);
   }

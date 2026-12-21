@@ -1,19 +1,21 @@
+import { closeSSE, configureLiveSync, connectSSE, ensureLiveSync } from "../core/live-sync.mjs";
+import { renderFeedbackReady } from "../ui/feedback-ready.mjs";
 import { openCommandPalette } from "./command-palette.mjs";
 import { refreshState } from "../core/runtime.mjs";
 import { getLang, syncLangFromState, t as tr, tCount as trCount } from "../core/i18n.mjs";
-// Rendering and live sync: chrome, view dispatch, applyState/refreshState and the SSE connection.
+// Rendering and live sync: chrome, view dispatch, applyState/refreshState and shared SSE wiring.
 import {
-  MODES, RELOAD_FOCUS_KEY, apiUrl, currentProject, esc, flushAllVisibleDrafts, hasActiveScreenDraft,
+  MODES, RELOAD_FOCUS_KEY, currentProject, esc, flushAllVisibleDrafts, hasActiveScreenDraft,
   isRecBusy, projPath, req, runtime, safeSet, send, syncDraftBadges, toast, ui,
 } from "../core/context.mjs";
 import { applyDeepLinkToState, restoreProjectSession, saveSessionState } from "../core/deep-link.mjs";
-import { syncAutoMarkSeen } from "../core/seen.mjs";
+import { cancelAutoMarkSeen, syncAutoMarkSeen } from "../core/seen.mjs";
 import {
   exitUpdatesQueue, getUpdatesQueueSnapshot, reconcileUpdatesQueue, stepUpdatesQueue, totalUnreadCount,
 } from "../core/updates-queue.mjs";
 import { bindDesign } from "../modules/design/bind.mjs";
 import { flushActiveDesignAutoSave, syncPendingDesignDraftsToServer } from "../modules/design/decisions.mjs";
-import { renderDesign } from "../modules/design/view.mjs";
+import { renderDesign, syncDesignStripTiles } from "../modules/design/view.mjs";
 import { bindGuide, renderGuide } from "../modules/guide/view.mjs";
 import { bindHq, buildHqModel, renderHq } from "../modules/hq/view.mjs";
 import { bindReels } from "../modules/reels/bind.mjs";
@@ -32,7 +34,9 @@ import { reattachRecorderUi } from "../ui/recorder/hud.mjs";
 import { notifyRecContextChange } from "../ui/recorder/telemetry.mjs";
 import { restoreRecPlayers, snapshotRecPlayers } from "../ui/review-cards.mjs";
 import { syncActiveVoiceUi } from "../ui/voice.mjs";
-import { switchMode, switchProject } from "./navigation.mjs";
+import { canvasShowing, lensAvailable } from "../modules/canvas/lens.mjs";
+import { releaseCanvasLens, renderCanvasLens } from "../modules/canvas/view.mjs";
+import { switchLens, switchMode, switchProject } from "./navigation.mjs";
 import { renderSysPop, syncSysButtonIndicator } from "./system-popover.mjs";
 
 function unreadCountsForProject(p) {
@@ -101,7 +105,28 @@ function renderUpdatesQueueBar() {
   });
 }
 
+// Stage | Canvas appears only for reviewers who opted into the Spatial Canvas experiment.
+function renderLensToggle() {
+  const el = document.getElementById("viewLensToggle");
+  if (!el) return;
+  const show = lensAvailable() && ["design", "reels", "texts"].includes(ui.mode) && Boolean(currentProject());
+  el.hidden = !show;
+  document.querySelector(".hdr")?.classList.toggle("has-lens", show);
+  if (!show) {
+    el.innerHTML = "";
+    return;
+  }
+  const active = ui.view === "canvas" ? "canvas" : "stage";
+  el.setAttribute("aria-label", tr("viewLens"));
+  el.innerHTML = [["stage", "carousel", tr("stage")], ["canvas", "board", tr("canvasLensCanvas")]].map(([id, icon, label]) =>
+    `<button type="button" data-lens-view="${id}" aria-pressed="${active === id}" class="${active === id ? "on" : ""}" title="${tr(id === "canvas" ? "switchToCanvas" : "switchToStage")}">${ic(icon)}<span>${label}</span></button>`).join("");
+  el.querySelectorAll("[data-lens-view]").forEach((b) => {
+    b.onclick = () => switchLens(b.dataset.lensView);
+  });
+}
+
 export function renderChrome() {
+  renderFeedbackReady(ui.state?.feedbackReady);
   reconcileUpdatesQueue(ui.state);
   const proj = currentProject();
   const isHq = ui.mode === "hq";
@@ -120,6 +145,7 @@ export function renderChrome() {
   }
   renderUpdatesQueueBar();
   syncSysButtonIndicator();
+  renderLensToggle();
 
   if (proj) {
     ui.projectId = proj.id;
@@ -129,11 +155,17 @@ export function renderChrome() {
   document.documentElement.style.setProperty("--accent", color);
 
   const projects = ui.state?.projects || [];
+  const workCountsByProj = new Map();
+  const unreadByProj = new Map();
+  for (const p of projects) {
+    workCountsByProj.set(p.id, activeWorkCountsForProject(p));
+    unreadByProj.set(p.id, unreadCountsForProject(p));
+  }
   const tabs = document.getElementById("projTabs");
   if (tabs) {
     tabs.innerHTML = projects.map((p) => {
-      const activeCount = activeWorkCountsForProject(p).total;
-      const u = unreadCountsForProject(p);
+      const activeCount = workCountsByProj.get(p.id)?.total || 0;
+      const u = unreadByProj.get(p.id);
       const uTitle = u.total > 0 ? trCount("updatedByAgent", { count: u.total }) : "";
       const isOn = !isHq && proj && p.id === proj.id;
       return `<button class="tab ${isOn ? "on" : ""}" data-proj="${esc(p.id)}" type="button"${uTitle ? ` title="${esc(`${p.name} · ${uTitle}`)}"` : ""}>
@@ -146,8 +178,9 @@ export function renderChrome() {
   }
 
   const hqModel = isHq ? buildHqModel() : null;
-  const projActiveCount = proj ? activeWorkCountsForProject(proj).total : 0;
-  const projUnread = proj ? unreadCountsForProject(proj) : { design: 0, reels: 0, texts: 0, guide: 0, total: 0 };
+  const projWork = proj ? (workCountsByProj.get(proj.id) || activeWorkCountsForProject(proj)) : { design: 0, reels: 0, texts: 0, guide: 0, total: 0 };
+  const projActiveCount = projWork.total;
+  const projUnread = proj ? (unreadByProj.get(proj.id) || unreadCountsForProject(proj)) : { design: 0, reels: 0, texts: 0, guide: 0, total: 0 };
   const mobBtn = document.getElementById("btnMobileProj");
   if (mobBtn) {
     mobBtn.classList.toggle("on", ui.mobileProjOpen);
@@ -167,8 +200,8 @@ export function renderChrome() {
   if (mobPop) {
     mobPop.classList.toggle("open", ui.mobileProjOpen);
     mobPop.innerHTML = projects.map((p) => {
-      const activeCount = activeWorkCountsForProject(p).total;
-      const u = unreadCountsForProject(p);
+      const activeCount = workCountsByProj.get(p.id)?.total || 0;
+      const u = unreadByProj.get(p.id);
       const uTitle = u.total > 0 ? trCount("updatedByAgent", { count: u.total }) : "";
       const on = !isHq && proj && p.id === proj.id;
       return `<button type="button" role="option" aria-selected="${on}" class="mob-proj-opt ${on ? "on" : ""}" data-mob-proj="${esc(p.id)}">
@@ -187,7 +220,7 @@ export function renderChrome() {
     });
   }
 
-  const counts = proj ? activeWorkCountsForProject(proj) : { design: 0, reels: 0, texts: 0, guide: 0 };
+  const counts = projWork;
   const modeTabsEl = document.getElementById("modeTabs");
   if (modeTabsEl) {
     modeTabsEl.innerHTML = MODES.map((m, idx) => {
@@ -242,6 +275,61 @@ export function bindSharedAnnotations(proj) {
   });
 }
 
+function replaceSiblingsAround(parent, anchor, nextParent, nextAnchor) {
+  const before = [];
+  const after = [];
+  let passed = false;
+  for (const child of [...nextParent.childNodes]) {
+    if (child === nextAnchor) { passed = true; continue; }
+    if (passed) after.push(child);
+    else before.push(child);
+  }
+  for (const child of [...parent.childNodes]) {
+    if (child !== anchor) child.remove();
+  }
+  for (const node of before) parent.insertBefore(node, anchor);
+  for (const node of after) parent.appendChild(node);
+}
+
+// Keep a mounted HTML preview <iframe> attached to the live document across full-screen
+// toggles, SSE snapshots, and decision updates so internal lightboxes/scroll/state never reload.
+function patchDesignKeepingInteractiveFrame(main, nextHtml) {
+  const liveDz = main.firstElementChild?.id === "dz" ? main.firstElementChild : null;
+  const liveStage = liveDz?.querySelector(":scope > #interactiveStage") || null;
+  const liveWrap = liveStage?.querySelector(":scope > #interactiveWrap") || null;
+  const liveFrame = liveWrap?.querySelector(":scope > #interactiveFrame") || null;
+  const liveKey = liveFrame?.dataset?.previewKey || "";
+  if (!liveFrame || !liveKey) return false;
+
+  const tpl = document.createElement("template");
+  tpl.innerHTML = nextHtml;
+  const nextDz = tpl.content.firstElementChild?.id === "dz" ? tpl.content.firstElementChild : null;
+  const nextStage = nextDz?.querySelector(":scope > #interactiveStage") || null;
+  const nextWrap = nextStage?.querySelector(":scope > #interactiveWrap") || null;
+  const nextFrame = nextWrap?.querySelector(":scope > #interactiveFrame") || null;
+  if (!nextFrame || nextFrame.dataset.previewKey !== liveKey) return false;
+
+  liveDz.className = nextDz.className;
+  replaceSiblingsAround(liveDz, liveStage, nextDz, nextStage);
+
+  liveStage.className = nextStage.className;
+  replaceSiblingsAround(liveStage, liveWrap, nextStage, nextWrap);
+
+  liveWrap.className = nextWrap.className;
+  for (const attr of ["data-vp", "data-decision-state"]) {
+    const val = nextWrap.getAttribute(attr);
+    if (val !== null) liveWrap.setAttribute(attr, val);
+    else liveWrap.removeAttribute(attr);
+  }
+  replaceSiblingsAround(liveWrap, liveFrame, nextWrap, nextFrame);
+
+  const nextTitle = nextFrame.getAttribute("title");
+  if (nextTitle !== null && liveFrame.getAttribute("title") !== nextTitle) {
+    liveFrame.setAttribute("title", nextTitle);
+  }
+  return true;
+}
+
 const VIEWS = {
   hq: [renderHq, bindHq],
   design: [renderDesign, bindDesign],
@@ -269,6 +357,17 @@ export function renderAll() {
   const proj = currentProject();
   const main = document.getElementById("main");
   if (!proj && ui.mode !== "hq") { main.innerHTML = `<div class="empty"><h3>${tr("noProjects")}</h3></div>`; return; }
+
+  // Canvas lens: the board owns #main and patches itself, so none of the Stage re-render work applies.
+  document.querySelector(".app")?.classList.toggle("is-canvas", canvasShowing());
+  if (canvasShowing()) {
+    cancelAutoMarkSeen();
+    hideFsHoverCard();
+    renderCanvasLens(proj, main);
+    saveSessionState();
+    return;
+  }
+  releaseCanvasLens();
 
   // Preserva campo em edição, o <video> ativo, o <eyeball-inspector> e os carrosséis (<img>) quando o SSE/real-time ou ←/→ re-renderizam a tela.
   const ae = document.activeElement;
@@ -327,7 +426,19 @@ export function renderAll() {
   main.lang = getLang();
   // Note autosaves can update ui.state while the reviewer is still looking at the old content.
   runtime.displayedReview = null;
-  main.innerHTML = render(proj);
+  runtime.reusableDesignStripSig = (!languageChanged && ui.mode === "design" && existingDesignTrack?.dataset?.stripSig)
+    ? existingDesignTrack.dataset.stripSig
+    : "";
+  let nextHtml;
+  try {
+    nextHtml = render(proj);
+  } finally {
+    runtime.reusableDesignStripSig = "";
+  }
+  const keptInteractiveFrame = ui.mode === "design" && patchDesignKeepingInteractiveFrame(main, nextHtml);
+  if (!keptInteractiveFrame) {
+    main.innerHTML = nextHtml;
+  }
   restoreRecPlayers(main, recPlayersSnap);
 
   let preservedTextarea = null;
@@ -417,54 +528,7 @@ export function renderAll() {
   if (existingDesignTrack && ui.mode === "design") {
     const freshTrack = document.getElementById("designStripTrack");
     if (!languageChanged && freshTrack && freshTrack.dataset.stripSig === existingDesignTrack.dataset.stripSig) {
-      const freshByIdx = new Map();
-      freshTrack.querySelectorAll("[data-design-idx]").forEach((btn) => {
-        freshByIdx.set(btn.dataset.designIdx, btn);
-      });
-      existingDesignTrack.querySelectorAll("[data-design-idx]").forEach((btn) => {
-        const freshBtn = freshByIdx.get(btn.dataset.designIdx);
-        btn.classList.toggle("on", Number(btn.dataset.designIdx) === ui.designIdx);
-        if (!freshBtn) return;
-        const bkt = freshBtn.dataset.bkt || "";
-        const unread = freshBtn.dataset.unread === "1";
-        const hasAlert = freshBtn.dataset.alert === "1";
-        if (btn.dataset.bkt !== bkt) {
-          btn.dataset.bkt = bkt;
-          btn.classList.toggle("out", bkt === "out");
-          btn.classList.toggle("unchanged", bkt === "unchanged");
-          const dot = btn.querySelector(".fs-dot");
-          if (dot) dot.className = `fs-dot dot ${bkt}`;
-        }
-        if (btn.dataset.unread !== (unread ? "1" : "0")) {
-          btn.dataset.unread = unread ? "1" : "0";
-          btn.classList.toggle("is-unread", unread);
-          const uDot = btn.querySelector(".fs-unread-dot");
-          if (unread && !uDot) {
-            const el = document.createElement("span");
-            el.className = "fs-unread-dot";
-            el.setAttribute("aria-hidden", "true");
-            btn.appendChild(el);
-          } else if (!unread && uDot) {
-            uDot.remove();
-          }
-        }
-        if (btn.dataset.alert !== (hasAlert ? "1" : "0")) {
-          btn.dataset.alert = hasAlert ? "1" : "0";
-          const aDot = btn.querySelector(".fs-alert-dot");
-          if (hasAlert && !aDot) {
-            const el = document.createElement("span");
-            el.className = "fs-alert-dot";
-            el.setAttribute("aria-hidden", "true");
-            btn.appendChild(el);
-          } else if (!hasAlert && aDot) {
-            aDot.remove();
-          }
-        }
-        const nextLabel = freshBtn.getAttribute("aria-label");
-        if (nextLabel && btn.getAttribute("aria-label") !== nextLabel) {
-          btn.setAttribute("aria-label", nextLabel);
-        }
-      });
+      syncDesignStripTiles(existingDesignTrack, proj);
       freshTrack.replaceWith(existingDesignTrack);
     }
   }
@@ -561,15 +625,37 @@ export function isTextSelectionPopoverOpen() {
   return Boolean(document.querySelector(".va-pop"));
 }
 
+function isOlderState(candidate, reference) {
+  if (!candidate || !reference || typeof candidate !== "object" || typeof reference !== "object") return false;
+  if (!reference.serverInstanceId || candidate.serverInstanceId !== reference.serverInstanceId) return false;
+  return Number.isFinite(reference.stateSeq) && Number.isFinite(candidate.stateSeq) && candidate.stateSeq < reference.stateSeq;
+}
+
+export function isStaleStateSnapshot(nextState) {
+  return isOlderState(nextState, ui.state);
+}
+
 export function applyState(nextState, { force = false, beforeRender = null } = {}) {
   if (!nextState || typeof nextState !== "object") return false;
+  if (isOlderState(nextState, ui.state)) {
+    if (beforeRender) {
+      beforeRender();
+      renderAll();
+      if (ui.sysOpen) renderSysPop();
+    }
+    return false;
+  }
+  if (ui.pendingState && isOlderState(nextState, ui.pendingState)) {
+    if (!force) return false;
+    nextState = ui.pendingState;
+  }
   if (
     nextState.uiVersion &&
     window.__STUDIO_UI_VERSION__ &&
     nextState.uiVersion !== window.__STUDIO_UI_VERSION__
   ) {
     if (isRecBusy() || ((ui.recording || ui.frameAnnotating) && !force)) {
-      ui.pendingState = nextState;
+      if (!ui.pendingState || !isOlderState(nextState, ui.pendingState)) ui.pendingState = nextState;
       return false;
     }
     flushActiveDesignAutoSave({ keepalive: true });
@@ -594,11 +680,15 @@ export function applyState(nextState, { force = false, beforeRender = null } = {
     location.replace(u.toString());
     return false;
   }
-  if ((ui.recording || isRecBusy() || ui.reframing || ui.vaNoteEditing || ui.frameAnnotating || isMainTextareaFocused() || isTextSelectionPopoverOpen()) && !force) {
-    ui.pendingState = nextState;
+  if ((ui.recording || isRecBusy() || ui.reframing || ui.vaNoteEditing || ui.frameAnnotating || runtime.pointerDownInMain || isMainTextareaFocused() || isTextSelectionPopoverOpen()) && !force) {
+    if (!ui.pendingState || !isOlderState(nextState, ui.pendingState)) ui.pendingState = nextState;
     return false;
   }
   if (!force && ui.state && nextState.revision && nextState.revision === runtime.lastAppliedRevision) {
+    if (!ui.pendingState || !isOlderState(nextState, ui.pendingState)) ui.pendingState = null;
+    if (Number.isFinite(nextState.stateSeq) && (!Number.isFinite(ui.state.stateSeq) || nextState.stateSeq > ui.state.stateSeq)) {
+      ui.state.stateSeq = nextState.stateSeq;
+    }
     return false;
   }
   if (!runtime.savingLanguage) syncLangFromState(nextState);
@@ -615,67 +705,10 @@ export function applyState(nextState, { force = false, beforeRender = null } = {
   return true;
 }
 
-let eventSource = null;
-
-let sseReconnectTimer = null;
-
-let sseFallbackTimer = null;
-
-export function closeSSE() {
-  if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = null; }
-  if (eventSource) {
-    try { eventSource.close(); } catch {}
-    eventSource = null;
-  }
-  runtime.sseConnected = false;
-}
-
-export function connectSSE() {
-  closeSSE();
-  const dot = document.getElementById("sseDot");
-  if (typeof EventSource === "undefined") {
-    if (!sseFallbackTimer) sseFallbackTimer = setInterval(() => refreshState().catch(() => {}), 3000);
-    return;
-  }
-  const es = new EventSource(apiUrl("/api/events"));
-  eventSource = es;
-  es.onopen = () => {
-    const wasOffline = !runtime.sseConnected;
-    runtime.sseConnected = true;
-    dot?.classList.remove("off");
+configureLiveSync({
+  onStatusChange: () => {
     if (ui.sysOpen) renderSysPop();
-    if (sseFallbackTimer) { clearInterval(sseFallbackTimer); sseFallbackTimer = null; }
-    if (wasOffline) refreshState().catch(() => {});
-  };
-  es.addEventListener("snapshot", (ev) => {
-    runtime.sseConnected = true;
-    dot?.classList.remove("off");
-    if (sseFallbackTimer) { clearInterval(sseFallbackTimer); sseFallbackTimer = null; }
-    try {
-      applyState(JSON.parse(ev.data));
-    } catch {}
-  });
-  es.addEventListener("state", (ev) => {
-    try {
-      const msg = JSON.parse(ev.data);
-      if (ui.state && msg.revision === runtime.lastAppliedRevision) return;
-      refreshState().catch(() => {});
-    } catch {}
-  });
-  es.onerror = () => {
-    runtime.sseConnected = false;
-    dot?.classList.add("off");
-    if (ui.sysOpen) renderSysPop();
-    if (!sseFallbackTimer) sseFallbackTimer = setInterval(() => refreshState().catch(() => {}), 4000);
-    if (es.readyState === EventSource.CLOSED && !sseReconnectTimer) {
-      sseReconnectTimer = setTimeout(connectSSE, 2000);
-    }
-  };
-}
+  },
+});
 
-export function ensureLiveSync(forceFetch = false) {
-  if (!eventSource || eventSource.readyState === EventSource.CLOSED) {
-    connectSSE();
-  }
-  if (forceFetch) refreshState().catch(() => {});
-}
+export { closeSSE, connectSSE, ensureLiveSync };

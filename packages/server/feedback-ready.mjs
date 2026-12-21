@@ -1,0 +1,45 @@
+import { buildGlobalFeedbackPreview, commitProjectTurn } from "../core/feedback-turns.mjs";
+import { PROJECTS_DIR, loadStudioConfig, newId } from "../core/storage.mjs";
+import { callbackTarget, deliver } from "./notify.mjs";
+
+export { buildGlobalFeedbackPreview };
+
+export async function commitGlobalFeedbackTurn(input, { projectsDir = PROJECTS_DIR, config = loadStudioConfig() } = {}) {
+  if (!input || typeof input !== "object" || Array.isArray(input) ||
+      Object.keys(input).some(key => !["projectIds", "note", "dryRun"].includes(key))) {
+    throw Object.assign(new Error("Invalid feedback turn request"), { statusCode: 400 });
+  }
+  const { projectIds, note: rawNote = "", dryRun = false } = input;
+  if (typeof dryRun !== "boolean" || typeof rawNote !== "string" || rawNote.trim().length > 2000) {
+    throw Object.assign(new Error("Invalid note or dryRun"), { statusCode: 400 });
+  }
+  const note = rawNote.trim();
+  const preview = buildGlobalFeedbackPreview(projectsDir, config, { projectIds, note, readOnly: dryRun });
+  if (dryRun) return { ok: true, dryRun, preview };
+  if (!preview.pendingProjects.length) return { ok: true, committed: false, batchId: null, results: [], preview };
+
+  const batchId = newId("batch");
+  const committedAt = new Date().toISOString();
+  const transport = config.agentCallbackUrl ? "webhook" : "pull";
+  const results = [];
+  for (const project of preview.pendingProjects) {
+    const { projectId, name: projectName, currentRevision: feedbackRevision, routes, messageText, counts, summary } = project;
+    const turnId = newId("turn");
+    const metadata = { batchId, turnId, committedAt, projectId, projectName, note };
+    const turn = { ...metadata, feedbackRevision, transport, routes, messageText, counts, summary };
+    try {
+      const committed = await commitProjectTurn(turn, projectsDir, async route => {
+        if (transport === "pull") return;
+        const { turnId, batchId, committedAt, note } = turn;
+        await deliver(callbackTarget(config, []), config.agentCallbackToken, {
+          event: "studio.feedback_ready", turnId, batchId, committedAt, note, ...route,
+        });
+      });
+      if (committed) results.push({ ...turn, committed, delivered: transport === "webhook" });
+    } catch (err) {
+      results.push({ ...turn, committed: false, delivered: false, error: err.message });
+    }
+  }
+  return { ok: results.every(r => !r.error), committed: results.some(r => r.committed), batchId,
+    transport, results, preview, messageText: preview.messageText };
+}

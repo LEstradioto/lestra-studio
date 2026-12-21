@@ -3,6 +3,7 @@ import { textItemsForProject } from "../modules/texts/model.mjs";
 // Deep links and per-project session restore: URL <-> ui state
 import { queryLanguage } from "./i18n.mjs";
 import { allQueueItems, designModel, filteredItems } from "../modules/design/model.mjs";
+import { reelReview, syncReviewScope } from "../modules/reels/review-state.mjs";
 import { currentProject, persistSessionStore, safeSet, sessionStore, ui } from "./context.mjs";
 
 export function restoreProjectSession(proj, { includeGlobal = false } = {}) {
@@ -51,6 +52,9 @@ export function applyDeepLinkToState(dl) {
     ui.mode = dl.mode;
     safeSet("ls_mode", ui.mode);
   }
+  // A link that names one item without naming a lens opens that item, which is what Stage shows.
+  if (dl.view) ui.view = dl.view;
+  else if (dl.item || dl.reel || dl.text) ui.view = "stage";
   if (dl.filter) {
     const norm = normalizeBucketFilter(dl.filter);
     const targetMode = dl.mode || ui.mode || "design";
@@ -99,6 +103,15 @@ export function applyDeepLinkToState(dl) {
       if (!visible.some((x) => x.id === r.id) || (bucketOf("reels", r, { proj }) === "out" && ui.bucketFilter.reels === "active")) {
         ui.bucketFilter.reels = "all";
       }
+      // A time link (`&t=<seconds>`, optional `&rev=<version>`) reopens the reel paused on that frame.
+      if (dl.time !== null && dl.time !== undefined) {
+        syncReviewScope(proj.id, r.id);
+        reelReview.seekOnLoad = dl.time;
+        if (dl.rev) {
+          reelReview.version = dl.rev;
+          reelReview.versionFilter = dl.rev;
+        }
+      }
     }
   }
   if (dl.text) {
@@ -132,6 +145,7 @@ export function syncUrlFromState() {
     } else {
       params.set("project", proj.id);
       params.set("mode", ui.mode);
+      if (ui.view === "canvas") params.set("view", "canvas");
     }
     if (ui.mode === "design" && proj) {
       const m = designModel(proj);

@@ -20,6 +20,8 @@ import { moveHqSelection, openHqAtIndex, openHqSelected } from "../modules/hq/vi
 import {
   closeFrameAnnotator, saveFrameAnnotator, undoFrameAnnotatorStroke,
 } from "../modules/reels/frame-annotator.mjs";
+import { closeReelDraw, redoReelDrawStroke, undoReelDrawStroke } from "../modules/reels/inline-draw.mjs";
+import { dismissReelShapes, postReelComposer } from "../modules/reels/review-bind.mjs";
 import {
   escapeReelNoteToVideo, openReelLiveNoteTimePin, setReelDrawer,
 } from "../modules/reels/live-note.mjs";
@@ -39,6 +41,8 @@ import { setToolsOpen } from "../ui/tool-rail.mjs";
 import {
   closeCheatsheet, closeCommandPalette, cmdTab, openCheatsheet, openCommandPalette, setCommandTab,
 } from "./command-palette.mjs";
+import { cancelCanvas, handleCanvasKeydown, handleCanvasKeyup, releaseCanvasKeys } from "../modules/canvas/keys.mjs";
+import { canvasShowing } from "../modules/canvas/lens.mjs";
 import { cycleProject, switchMode } from "./navigation.mjs";
 import { setMobileProjPop, setSysPop } from "./system-popover.mjs";
 
@@ -54,6 +58,7 @@ function handleEscapeLadder() {
   if (ui.lightboxOpen) { closeFrameLightbox(); return; }
   if (ui.historyOpen) { closeHistoryModal(); return; }
   if (ui.frameAnnotating) { closeFrameAnnotator(); return; }
+  if (ui.mode === "reels" && ui.reelDrawing) { closeReelDraw(); return; }
   if (cancelRecDrawMode()) return;
   if (ui.recording && ui.recognition) { ui.recognition.stop(); return; }
   if (ui.cmdOpen) { closeCommandPalette(); return; }
@@ -73,6 +78,9 @@ function handleEscapeLadder() {
     document.activeElement.blur();
     return;
   }
+  // On the Canvas, Escape steps out of a gesture, a tool or a selection. Stage panels are not on screen.
+  if (canvasShowing()) { cancelCanvas(); return; }
+  if (ui.mode === "reels" && dismissReelShapes()) return;
   // Stopping the motion comes before closing panels, including the filmstrip peek every navigation opens.
   if (ui.mode === "design" && ui.autoPanicActive) { cancelAutoPanic(); return; }
   if (["design", "reels", "texts"].includes(ui.mode) && ((ui.stripOpen[ui.mode] && !ui.stripPinned[ui.mode]) || ui.stripPeek[ui.mode])) {
@@ -103,6 +111,7 @@ function getDeepActiveElement() {
 // Global keydown/keyup/blur: routes keys through the app keymap and runs the resolved action.
 export function bindKeyboard() {
   document.addEventListener("keydown", (e) => {
+    if (document.getElementById("feedbackReadyModal")?.open) return;
     if (e.defaultPrevented) return;
     const active = getDeepActiveElement();
     const tag = active?.tagName;
@@ -145,6 +154,42 @@ export function bindKeyboard() {
 
     // Tab, Shift+Tab, and F6 MUST stay native browser focus navigation (WCAG AA)
     if (e.key === "F6" || e.key === "Tab") return;
+
+    // Canvas lens: the board owns the single-key grammar (V H D A R N T E 1 0 + - Space Delete ⌘Z),
+    // so Stage decision keys never fire here. Only shell-level shortcuts stay alive.
+    if (canvasShowing()) {
+      if (isTyping) return;
+      if (!ui.singleKeyShortcuts && !e.metaKey && !e.ctrlKey && !e.altKey && /^[vhdarnte10+=_-]$/i.test(e.key)) return;
+      if (handleCanvasKeydown(e)) return;
+      const shell = resolveAppShortcut(e, {
+        mode: ui.mode, isTyping, isWidgetFocused: false, singleKeyShortcuts: ui.singleKeyShortcuts,
+        isZoomed: false, isVideo: false, isRecording: false,
+      }, null);
+      if (!shell || !["switch-mode", "cycle-project", "cheatsheet"].includes(shell.action)) return;
+      if (shell.preventDefault) e.preventDefault();
+      if (shell.action === "switch-mode") switchMode(shell.mode);
+      else if (shell.action === "cycle-project") cycleProject(shell.delta);
+      else openCheatsheet();
+      return;
+    }
+
+    // While drawing, Enter saves from anywhere except another text field (⌘↵ saves from there too).
+    if (ui.mode === "reels" && ui.reelDrawing && e.key === "Enter" && !e.altKey && !e.shiftKey && !e.isComposing
+      && (!isTyping || active?.id === "reelDrawNote" || e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      postReelComposer();
+      return;
+    }
+    if (ui.mode === "reels" && ui.reelDrawing && (e.metaKey || e.ctrlKey) && !e.altKey) {
+      // Text edits keep the browser's own undo; otherwise ⌘Z and ⇧⌘Z step through the shapes.
+      const editedText = active?.id === "reelDrawNote" && active.value !== "";
+      if ((e.key.toLowerCase() === "z" || e.code === "KeyZ") && !editedText) {
+        e.preventDefault();
+        if (e.shiftKey) redoReelDrawStroke();
+        else if (undoReelDrawStroke()) toast(tr("strokeUndone"));
+        return;
+      }
+    }
 
     // Reliable ⌘Z / Ctrl+Z across buttons, Caps Lock, non-Latin layouts, and unedited focused note textareas (e.g. right after C or voice dictation)
     const isUndoKey = (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key.toLowerCase() === "z" || e.code === "KeyZ");
@@ -421,6 +466,7 @@ export function bindKeyboard() {
   });
 
   document.addEventListener("keyup", (e) => {
+    if (canvasShowing() && handleCanvasKeyup(e)) return;
     if (e.key === " " && (spaceHoldTimer || spacePeeking)) {
       clearTimeout(spaceHoldTimer);
       spaceHoldTimer = null;
@@ -444,6 +490,7 @@ export function bindKeyboard() {
   });
 
   window.addEventListener("blur", () => {
+    releaseCanvasKeys();
     clearTimeout(spaceHoldTimer);
     spaceHoldTimer = null;
     if (spacePeeking) { spacePeeking = false; getInspector()?.endPeek?.(); }

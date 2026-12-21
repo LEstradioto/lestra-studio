@@ -35,8 +35,8 @@ import {
 } from "./model.mjs";
 import { gotoItem, selectBundle, selectLocalVariant } from "./navigation.mjs";
 import {
-  resetItemState, autoPulsedReturnKeys, consumeReturnPulse, focusAnnotationPinOnStage, focusStagePin,
-  syncInspectorFromModel,
+  resetItemState, autoPulsedReturnKeys, consumeReturnPulse, ensureActiveItemDetailHydrated,
+  focusAnnotationPinOnStage, focusStagePin, syncInspectorFromModel,
 } from "./stage.mjs";
 
 let designEventsBound = false;
@@ -45,12 +45,6 @@ export function initDesignEvents() {
   if (designEventsBound) return;
   designEventsBound = true;
   document.addEventListener("studio-inspector-sync", syncDesignHud);
-  document.addEventListener("fullscreenchange", () => {
-    if (!document.fullscreenElement && ui.interactiveFullscreen) {
-      ui.interactiveFullscreen = false;
-      renderAll();
-    }
-  });
   document.addEventListener("click", (e) => {
     if (groupMembersOpen && document.contains(e.target) && !e.target.closest?.("#groupMembersPop, #btnGroupMembers")) {
       setGroupMembersOpen(false);
@@ -147,8 +141,11 @@ export function bindDesign(proj) {
         </div>`;
     },
   });
-  main.querySelectorAll("#designStripTrack [data-design-idx]").forEach((btn) => {
-    btn.onclick = () => {
+  const designTrack = document.getElementById("designStripTrack");
+  if (designTrack) {
+    designTrack.onclick = (ev) => {
+      const btn = ev.target?.closest?.("[data-design-idx]");
+      if (!btn || !designTrack.contains(btn)) return;
       const nextIdx = Number(btn.dataset.designIdx);
       hideFsHoverCard();
       if (!ui.stripPinned.design) ui.stripOpen.design = false;
@@ -165,7 +162,7 @@ export function bindDesign(proj) {
       ui.designIdx = resolvedIdx >= 0 ? resolvedIdx : Math.max(0, Math.min(nextList.length - 1, nextIdx));
       renderAll();
     };
-  });
+  }
   bindStripDots("design", (nextIdx) => {
     if (nextIdx === ui.designIdx) return;
     exitUpdatesQueue({ silent: true });
@@ -234,6 +231,9 @@ export function bindDesign(proj) {
       if (reason === "param") {
         syncLensParam();
         return;
+      }
+      if (reason === "bands" && st.bands) {
+        ensureActiveItemDetailHydrated();
       }
       if (reason === "bands" && !st.bands && ui.columnsPreferred && !st.columns) {
         insp.setState({ columns: true }, "columns-restored");

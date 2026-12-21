@@ -42,18 +42,30 @@ export function seenFields(entry, unread) {
   return { lastSeenAt: entry.agentUpdatedAt > now ? entry.agentUpdatedAt : now };
 }
 
-export function localAsset(dir, rel) {
+export function localAsset(dir, rel, dirCache = null) {
   if (typeof rel !== "string" || !rel || path.isAbsolute(rel) || /[\\\0]/.test(rel)) return null;
   const parts = rel.split("/");
   if (parts.includes("..") || Buffer.byteLength(rel) > 4096) return null;
-  let stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  const checkDir = (p) => {
+    if (dirCache && dirCache.has(p)) return dirCache.get(p);
+    const ok = Boolean(fs.lstatSync(p, { throwIfNoEntry: false })?.isDirectory());
+    if (dirCache) dirCache.set(p, ok);
+    return ok;
+  };
+  if (!checkDir(dir)) return null;
   let file = dir;
-  for (const part of parts) {
-    if (!stat?.isDirectory() || Buffer.byteLength(part) > 255) return null;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (Buffer.byteLength(part) > 255) return null;
     file = path.join(file, part);
-    stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (i < parts.length - 1) {
+      if (!checkDir(file)) return null;
+    } else {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      return stat?.isFile() ? file : null;
+    }
   }
-  return stat?.isFile() ? file : null;
+  return null;
 }
 
 export function sha256(data) {
@@ -97,15 +109,34 @@ function captureStatus(raw) {
 }
 
 const FILE_HASH_CACHE = new Map();
+const FILE_HASH_CACHE_MAX = 16384;
 
 function cachedFileSha256(file) {
-  const st = fs.statSync(file);
-  const key = `${file}\0${st.mtimeMs}\0${st.ctimeMs}\0${st.ino}\0${st.size}`;
-  let hex = FILE_HASH_CACHE.get(key);
-  if (hex) return hex;
-  hex = sha256(fs.readFileSync(file));
-  if (FILE_HASH_CACHE.size >= 4096) FILE_HASH_CACHE.clear();
-  FILE_HASH_CACHE.set(key, hex);
+  const st = fs.lstatSync(file, { bigint: true });
+  const cached = FILE_HASH_CACHE.get(file);
+  if (
+    cached &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino &&
+    cached.size === st.size
+  ) {
+    FILE_HASH_CACHE.delete(file);
+    FILE_HASH_CACHE.set(file, cached);
+    return cached.hex;
+  }
+  const hex = sha256(fs.readFileSync(file));
+  if (cached) FILE_HASH_CACHE.delete(file);
+  else if (FILE_HASH_CACHE.size >= FILE_HASH_CACHE_MAX) {
+    FILE_HASH_CACHE.delete(FILE_HASH_CACHE.keys().next().value);
+  }
+  FILE_HASH_CACHE.set(file, {
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    ino: st.ino,
+    size: st.size,
+    hex,
+  });
   return hex;
 }
 
@@ -117,18 +148,25 @@ export function snapshotPaths(image, suffix, candidate) {
   return candidate ? [sibling, "snapshots/" + sibling.replace(/^depois\//, "")] : [sibling];
 }
 
-export function itemHash(dir, item, kind) {
+export function itemHash(dir, item, kind, dirCache = null, watchedFiles = null) {
   const asset = rel => {
-    const file = localAsset(dir, rel);
-    return file ? ["file", cachedFileSha256(file)] : ["ref", rel || ""];
+    const file = localAsset(dir, rel, dirCache);
+    if (file) {
+      if (watchedFiles) watchedFiles.add(file);
+      return ["file", cachedFileSha256(file)];
+    }
+    return ["ref", rel || ""];
   };
   const sidecars = [];
   if (kind === "regression") {
     for (const [index, image] of [item.beforeImage, item.afterImage].entries()) {
       for (const suffix of SNAPSHOT_SUFFIXES) {
         const paths = snapshotPaths(image, suffix, index === 1);
-        const file = paths.map(rel => localAsset(dir, rel)).find(Boolean);
-        if (file) sidecars.push([index, suffix, sha256(fs.readFileSync(file))]);
+        const file = paths.map(rel => localAsset(dir, rel, dirCache)).find(Boolean);
+        if (file) {
+          if (watchedFiles) watchedFiles.add(file);
+          sidecars.push([index, suffix, cachedFileSha256(file)]);
+        }
       }
     }
   }

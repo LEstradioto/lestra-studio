@@ -18,7 +18,7 @@ import { bindCommandPalette } from "./shell/command-palette.mjs";
 import { bindKeyboard } from "./shell/keyboard.mjs";
 import { lastProjectMode, switchMode } from "./shell/navigation.mjs";
 import {
-  applyState, connectSSE, ensureLiveSync, isMainTextareaFocused, isTextSelectionPopoverOpen, renderAll,
+  applyState, closeSSE, connectSSE, ensureLiveSync, isMainTextareaFocused, isTextSelectionPopoverOpen, renderAll,
 } from "./shell/render.mjs";
 import { setMobileProjPop, fetchHqData, fetchSystemStatus, setSysPop } from "./shell/system-popover.mjs";
 import { initFrameLightbox } from "./ui/annotations.mjs";
@@ -185,6 +185,66 @@ export function initShell() {
     }
   });
 
+  let pointerDownSafetyTimer = null;
+  let pointerFlushTimer = null;
+  const activeMainPointers = new Set();
+  const flushPendingAfterPointer = () => {
+    clearTimeout(pointerFlushTimer);
+    pointerFlushTimer = setTimeout(() => {
+      pointerFlushTimer = null;
+      if (!ui.pendingState) return;
+      if (ui.recording || isRecBusy() || ui.reframing || ui.vaNoteEditing || ui.frameAnnotating || runtime.pointerDownInMain || isMainTextareaFocused() || isTextSelectionPopoverOpen()) return;
+      const next = ui.pendingState;
+      ui.pendingState = null;
+      if (next.revision && next.revision === runtime.lastAppliedRevision) return;
+      applyState(next, { force: true });
+    }, 0);
+  };
+  const armPointerSafety = () => {
+    clearTimeout(pointerDownSafetyTimer);
+    pointerDownSafetyTimer = setTimeout(() => {
+      pointerDownSafetyTimer = null;
+      activeMainPointers.clear();
+      if (!runtime.pointerDownInMain) return;
+      runtime.pointerDownInMain = false;
+      if (ui.pendingState) flushPendingAfterPointer();
+    }, 4000);
+  };
+  const endPointerInMain = (ev) => {
+    if (ev && typeof ev.pointerId === "number") {
+      activeMainPointers.delete(ev.pointerId);
+      if (activeMainPointers.size > 0) {
+        armPointerSafety();
+        return;
+      }
+    } else {
+      activeMainPointers.clear();
+    }
+    clearTimeout(pointerDownSafetyTimer);
+    pointerDownSafetyTimer = null;
+    if (!runtime.pointerDownInMain) return;
+    runtime.pointerDownInMain = false;
+    if (ui.pendingState) flushPendingAfterPointer();
+  };
+  document.addEventListener("pointerdown", (e) => {
+    const main = document.getElementById("main");
+    if (!main || !main.contains(e.target)) return;
+    if (typeof e.pointerId === "number") activeMainPointers.add(e.pointerId);
+    runtime.pointerDownInMain = true;
+    armPointerSafety();
+  }, { capture: true, passive: true });
+  window.addEventListener("pointermove", (e) => {
+    if (!runtime.pointerDownInMain) return;
+    if (e.pointerType === "mouse" && e.buttons === 0) {
+      endPointerInMain();
+      return;
+    }
+    armPointerSafety();
+  }, { capture: true, passive: true });
+  window.addEventListener("pointerup", endPointerInMain, { capture: true, passive: true });
+  window.addEventListener("pointercancel", endPointerInMain, { capture: true, passive: true });
+  window.addEventListener("blur", () => endPointerInMain());
+
   let pendingTextareaFlushTimer = null;
   document.addEventListener("focusout", (e) => {
     const t = e.target;
@@ -195,7 +255,7 @@ export function initShell() {
     pendingTextareaFlushTimer = setTimeout(() => {
       pendingTextareaFlushTimer = null;
       if (!ui.pendingState) return;
-      if (ui.recording || isRecBusy() || ui.reframing || ui.vaNoteEditing || ui.frameAnnotating || isMainTextareaFocused() || isTextSelectionPopoverOpen()) return;
+      if (ui.recording || isRecBusy() || ui.reframing || ui.vaNoteEditing || ui.frameAnnotating || runtime.pointerDownInMain || isMainTextareaFocused() || isTextSelectionPopoverOpen()) return;
       const next = ui.pendingState;
       ui.pendingState = null;
       if (next.revision && next.revision === runtime.lastAppliedRevision) return;
@@ -218,6 +278,7 @@ export function initShell() {
   });
   window.addEventListener("pagehide", () => {
     cancelAutoMarkSeen();
+    closeSSE();
     flushActiveDesignAutoSave({ keepalive: true });
     flushActiveReelNoteAutoSave({ keepalive: true });
     flushActiveVaTextNoteAutoSave({ keepalive: true });

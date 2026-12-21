@@ -32,7 +32,7 @@ export function countBuckets(kind, items, ctx = {}) {
     c[b] = (c[b] || 0) + 1;
     if (["todo", "warn", "new_baseline"].includes(b) || (b === "error" && it.decision !== "rejected")) c.open += 1;
     if (isItemUnread(kind, it)) c.unread += 1;
-    if (kind === "design" && !it.isTechnicalPolish && itemHasAlerts(it, ctx.proj, ctx.bundle)) {
+    if (!ctx.skipAlerts && kind === "design" && !it.isTechnicalPolish && itemHasAlerts(it, ctx.proj, ctx.bundle)) {
       c.alerts += 1;
     }
   }
@@ -44,7 +44,7 @@ export function activeWorkCountsForProject(p) {
   if (!p) return { design: 0, reels: 0, texts: 0, guide: 0, total: 0 };
   let design = 0;
   for (const b of p.bundles || []) {
-    design += countBuckets("design", allQueueItems(b), { proj: p, bundle: b }).open;
+    design += countBuckets("design", allQueueItems(b), { proj: p, bundle: b, skipAlerts: true }).open;
   }
   const reelsC = countBuckets("reels", p.reels || [], { proj: p });
   const reels = reelsC.todo + reelsC.warn;
@@ -396,24 +396,35 @@ export function bindFilmstripInteractions(mode, { drawerId, trackId, pinBtnId, c
       scheduleStripPeekHide(mode, 2200);
     }
   };
-  track.querySelectorAll(".fs-tile").forEach((tile) => {
-    tile.onpointerenter = (ev) => {
-      if (ev.pointerType && ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
-      if (!stripPointerMovedSincePeek[mode]) return;
+  let hoveredTile = null;
+  track.onpointerover = (ev) => {
+    if (ev.pointerType && ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
+    if (!stripPointerMovedSincePeek[mode]) return;
+    const tile = ev.target?.closest?.(".fs-tile");
+    if (!tile || !track.contains(tile) || tile === hoveredTile) return;
+    hoveredTile = tile;
+    const html = onHoverHtml?.(tile);
+    if (html) showFsHoverCard(tile, html);
+  };
+  track.onpointermove = (ev) => {
+    if (ev.pointerType && ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
+    if (!stripPointerMovedSincePeek[mode]) return;
+    const tile = ev.target?.closest?.(".fs-tile");
+    if (!tile || !track.contains(tile)) return;
+    hoveredTile = tile;
+    const card = document.getElementById("fsHoverCard");
+    if (card && !card.classList.contains("show") && !hoverCardOpenTimer) {
       const html = onHoverHtml?.(tile);
       if (html) showFsHoverCard(tile, html);
-    };
-    tile.onpointermove = (ev) => {
-      if (ev.pointerType && ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
-      if (!stripPointerMovedSincePeek[mode]) return;
-      const card = document.getElementById("fsHoverCard");
-      if (card && !card.classList.contains("show") && !hoverCardOpenTimer) {
-        const html = onHoverHtml?.(tile);
-        if (html) showFsHoverCard(tile, html);
-      }
-    };
-    tile.onpointerleave = hideFsHoverCard;
-  });
+    }
+  };
+  track.onpointerout = (ev) => {
+    if (!hoveredTile) return;
+    const nextTile = ev.relatedTarget?.closest?.(".fs-tile");
+    if (nextTile && nextTile === hoveredTile) return;
+    hoveredTile = null;
+    hideFsHoverCard();
+  };
   if (isStripOpenOrPinned(mode) || ui.stripPeek[mode]) {
     requestAnimationFrame(() => track.querySelector(".fs-tile.on")?.scrollIntoView({ inline: "center", block: "nearest" }));
   }

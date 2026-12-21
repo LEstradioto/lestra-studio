@@ -11,19 +11,14 @@ import {
 } from "./bundles-schema.mjs";
 import { readBundleDecisions as readSidecar, staleDecision } from "./bundles-sidecar.mjs";
 
-// The legacy decision merger only returns per-item and technical polish fields.
+// Older callers can still read just the batch log without loading the review.
 export function readBatchHistory(dir) {
   const file = localAsset(dir, OPEN_DECISIONS_FILE);
   const history = file && readJsonSafe(file, null)?.batchHistory;
   return Array.isArray(history) ? history.slice(-50) : [];
 }
 
-export function readBundleDecisions(dir) {
-  const state = readSidecar(dir);
-  const history = readBatchHistory(dir);
-  if (history.length) state.batchHistory = history;
-  return state;
-}
+export { readSidecar as readBundleDecisions };
 
 export function listBundles(projectId, rootDir = PROJECTS_DIR) {
   const dir = bundlesRoot(projectId, rootDir);
@@ -39,11 +34,65 @@ export function listBundles(projectId, rootDir = PROJECTS_DIR) {
   return out.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
 }
 
+const SPEC_CACHE = new Map();
+const SPEC_CACHE_MAX = 64;
+const BUNDLE_WATCHED_FILES = new Map();
+const BUNDLE_WATCHED_MAX = 2048;
+
+export function getWatchedBundleFiles(bundleDir) {
+  return BUNDLE_WATCHED_FILES.get(bundleDir) || null;
+}
+
+function recordWatchedBundleFiles(bundleDir, filesSet) {
+  if (BUNDLE_WATCHED_FILES.has(bundleDir)) BUNDLE_WATCHED_FILES.delete(bundleDir);
+  else if (BUNDLE_WATCHED_FILES.size >= BUNDLE_WATCHED_MAX) {
+    BUNDLE_WATCHED_FILES.delete(BUNDLE_WATCHED_FILES.keys().next().value);
+  }
+  BUNDLE_WATCHED_FILES.set(bundleDir, [...filesSet]);
+}
+
+function readBundleSpecCached(specPath) {
+  const st = fs.statSync(specPath, { throwIfNoEntry: false, bigint: true });
+  if (!st?.isFile()) {
+    SPEC_CACHE.delete(specPath);
+    return null;
+  }
+  const cached = SPEC_CACHE.get(specPath);
+  if (
+    cached &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino &&
+    cached.size === st.size
+  ) {
+    SPEC_CACHE.delete(specPath);
+    SPEC_CACHE.set(specPath, cached);
+    return cached.spec;
+  }
+  const spec = readJsonSafe(specPath, null);
+  if (!spec) {
+    SPEC_CACHE.delete(specPath);
+    return null;
+  }
+  if (cached) SPEC_CACHE.delete(specPath);
+  else if (SPEC_CACHE.size >= SPEC_CACHE_MAX) {
+    SPEC_CACHE.delete(SPEC_CACHE.keys().next().value);
+  }
+  SPEC_CACHE.set(specPath, {
+    mtimeNs: st.mtimeNs,
+    ctimeNs: st.ctimeNs,
+    ino: st.ino,
+    size: st.size,
+    spec,
+  });
+  return spec;
+}
+
 export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
   const bId = assertSafeSegment(bundleId, "bundleId");
   const bDir = resolveInside(bundlesRoot(projectId, rootDir), bId);
   const specPath = path.join(bDir, "review-bundle.json");
-  const spec = readJsonSafe(specPath, null);
+  const spec = readBundleSpecCached(specPath);
   if (!spec) return null;
 
   const decState = readSidecar(bDir);
@@ -52,6 +101,8 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
   const rawItems = bundleItems(spec);
   const items = new Array(rawItems.length);
   const surfaceSet = new Set();
+  const dirCache = new Map();
+  const watchedFiles = new Set();
 
   let approved = 0;
   let rejected = 0;
@@ -68,7 +119,7 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
     const variants = normalizeVariants(item.variants);
     const defaultVariant = variants?.length ? variants[0].id : "A";
 
-    const pairHash = (kind !== "regression" && tracking.hash) || itemHash(bDir, item, kind);
+    const pairHash = (kind !== "regression" && tracking.hash) || itemHash(bDir, item, kind, dirCache, watchedFiles);
     const stale = staleDecision(saved, tracking, pairHash, defaultVariant);
     const decision = stale ? "pending" : saved.status || "pending";
     surfaceSet.add(surface);
@@ -90,6 +141,7 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
       decisionHash: saved.decisionHash ?? null,
       decisionRound: saved.decisionRound ?? null,
       selectedVariant: saved.variant || defaultVariant,
+      ...(variants?.length > 1 && { variantSelected: Boolean(saved.variant) }),
       arena: variants?.length > 1 || kind === "arena"
         ? arenaState(saved.arena, arenaVariantIds(variants), kind === "arena")
         : null,
@@ -142,6 +194,7 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
     else pending++;
     items[idx] = normalized;
   }
+  recordWatchedBundleFiles(bDir, watchedFiles);
 
   const lifecycle = readBundleLifecycle(bDir, spec);
   const bundle = {
@@ -159,6 +212,7 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
     technicalPolish: Array.isArray(spec.technicalPolish) ? spec.technicalPolish : [],
     technicalPolishApproved: decState.technicalPolishApproved,
     decisionUpdatedAt: decState.updatedAt,
+    ...(decState.batchHistory && { batchDecisions: decState.batchHistory }),
     lifecycle,
     sourceThreadId: lifecycle.sourceThreadId,
     callbackUrl: lifecycle.callbackUrl,
@@ -190,4 +244,25 @@ export function loadBundle(projectId, bundleId, rootDir = PROJECTS_DIR) {
   if (spec.viewport && typeof spec.viewport === "object") bundle.viewport = { ...spec.viewport };
 
   return bundle;
+}
+
+export function loadBundleItemDetail(projectId, bundleId, itemId, rootDir = PROJECTS_DIR) {
+  const bId = assertSafeSegment(bundleId, "bundleId");
+  const bDir = resolveInside(bundlesRoot(projectId, rootDir), bId);
+  const spec = readBundleSpecCached(path.join(bDir, "review-bundle.json"));
+  if (!spec) return null;
+  const rawItems = bundleItems(spec);
+  for (let idx = 0; idx < rawItems.length; idx++) {
+    const item = rawItems[idx] || {};
+    const id = bundleItemId(item, idx);
+    if (id !== itemId) continue;
+    const variants = normalizeVariants(item.variants);
+    return structuredClone({
+      itemId: id,
+      bands: normalizeBands(item.bands) || null,
+      eval: normalizeEval(item.eval) || null,
+      ...(variants ? { variants: variants.map(v => ({ id: v.id, bands: v.bands || null, eval: v.eval || null })) } : {}),
+    });
+  }
+  return null;
 }

@@ -78,7 +78,6 @@ export function renderDesign(proj) {
   const showInteractive = Boolean(item && !isTechCard && m.hasPreview && (!m.hasImage || ui.interactive));
   if (!showInteractive && ui.interactiveFullscreen) {
     ui.interactiveFullscreen = false;
-    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
   }
   const activeIvp = item ? (ui.interactiveViewportByItem[itemScopeKey(proj, bundle, item)] || (ui.interactiveFullscreen && m.previewViewport !== "mobile" ? "fit" : m.previewViewport || ui.interactiveViewport || "fit")) : "fit";
   const fsVariants = item && Array.isArray(item.variants) && item.variants.length > 1 ? item.variants : [];
@@ -234,7 +233,7 @@ export function renderDesign(proj) {
               </div>
               <div class="interactive-wrap" id="interactiveWrap" data-vp="${esc(activeIvp)}"${decMeta ? ` data-decision-state="${decMeta.tone}"` : ""}>
                 ${decisionTabHtml(stageDecStatus, { id: "designDecisionTab" })}
-                <iframe id="interactiveFrame" class="interactive-frame" title="${esc(item.title)}" src="${esc(m.previewUrl)}" sandbox="allow-scripts allow-forms" loading="eager"></iframe>
+                <iframe id="interactiveFrame" class="interactive-frame" title="${esc(item.title)}" src="${esc(m.previewUrl)}" data-preview-key="${esc(`${m.previewUrl}|${itemVersionToken(item)}`)}" sandbox="allow-scripts allow-forms" loading="eager"></iframe>
               </div>
               ${isFsInteractive ? `<div class="interactive-fs-pill" id="interactiveFsPill" role="toolbar" aria-label="${tr("fullScreenControls")}">
                 <button type="button" data-nav="-1" title="${tr("previous")}">${ic("left")}</button>
@@ -299,7 +298,9 @@ export function renderDesign(proj) {
           <button type="button" id="btnPinDesignStrip" class="filmstrip-pin ${stripPinned ? "on" : ""}" aria-pressed="${stripPinned}" title="${tr("pinFilmstrip")}">${ic("pin")} ${stripPinned ? tr("pinned") : tr("pin")}</button>
           <button type="button" id="btnCloseDesignStrip" class="icon-btn" style="width:22px;height:22px" aria-label="${tr("closeFilmstrip")}" ${stripPinned ? "hidden" : ""}>${ic("x")}</button>
         </div>
-        <div class="filmstrip-track" id="designStripTrack" data-strip-sig="${esc(stripSig)}">
+        ${runtime.reusableDesignStripSig && runtime.reusableDesignStripSig === stripSig
+          ? `<div class="filmstrip-track" id="designStripTrack" data-strip-sig="${esc(stripSig)}" data-reused="1"></div>`
+          : `<div class="filmstrip-track" id="designStripTrack" data-strip-sig="${esc(stripSig)}">
           ${items.map((it, idx) => {
             const bkt = bucketOf("design", it, { proj, bundle });
             const thumbRel = it.isTechnicalPolish ? "" : (it.variants?.[0]?.afterImage || it.afterImage || it.beforeImage || "");
@@ -313,7 +314,7 @@ export function renderDesign(proj) {
               <span class="fs-dot dot ${bkt}" aria-hidden="true"></span>
             </button>`;
           }).join("")}
-        </div>
+        </div>`}
       </div>
       ${item ? variantRailHtml(m) : ""}
       ${item ? groupActionBarHtml(m, proj) || batchBarHtml(m, proj) : ""}
@@ -350,6 +351,59 @@ export function renderDesign(proj) {
     </div>
     ${item && !isTechCard ? drawerHtml(m) : ""}
   </section>`;
+}
+
+export function syncDesignStripTiles(track, proj) {
+  if (!track || !proj) return;
+  const m = designModel(proj);
+  const { bundle, items } = m;
+  if (!bundle || !Array.isArray(items)) return;
+  const children = track.children;
+  for (let idx = 0; idx < children.length; idx++) {
+    const btn = children[idx];
+    const it = items[idx];
+    btn.classList.toggle("on", idx === ui.designIdx);
+    if (!it) continue;
+    const bkt = bucketOf("design", it, { proj, bundle });
+    const unread = !it.isTechnicalPolish && Boolean(it.unread);
+    const hasAlert = !it.isTechnicalPolish && itemHasAlerts(it, proj, bundle);
+    if (btn.dataset.bkt !== bkt) {
+      btn.dataset.bkt = bkt;
+      btn.classList.toggle("out", bkt === "out");
+      btn.classList.toggle("unchanged", bkt === "unchanged");
+      const dot = btn.querySelector(".fs-dot");
+      if (dot) dot.className = `fs-dot dot ${bkt}`;
+    }
+    const nextUnread = unread ? "1" : "0";
+    if (btn.dataset.unread !== nextUnread) {
+      btn.dataset.unread = nextUnread;
+      btn.classList.toggle("is-unread", unread);
+      const uDot = btn.querySelector(".fs-unread-dot");
+      if (unread && !uDot) {
+        const el = document.createElement("span");
+        el.className = "fs-unread-dot";
+        el.setAttribute("aria-hidden", "true");
+        btn.appendChild(el);
+      } else if (!unread && uDot) {
+        uDot.remove();
+      }
+    }
+    const nextLabel = `${it.id} ${it.title}${unread ? ` (${tr("updatedLower")})` : ""}`;
+    if (btn.getAttribute("aria-label") !== nextLabel) btn.setAttribute("aria-label", nextLabel);
+    const nextAlert = hasAlert ? "1" : "0";
+    if (btn.dataset.alert !== nextAlert) {
+      btn.dataset.alert = nextAlert;
+      const aDot = btn.querySelector(".fs-alert-dot");
+      if (hasAlert && !aDot) {
+        const el = document.createElement("span");
+        el.className = "fs-alert-dot";
+        el.setAttribute("aria-hidden", "true");
+        btn.appendChild(el);
+      } else if (!hasAlert && aDot) {
+        aDot.remove();
+      }
+    }
+  }
 }
 
 registerRecContextProvider("design", designRecContext);

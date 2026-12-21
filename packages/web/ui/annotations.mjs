@@ -158,10 +158,7 @@ export function pushAnnotationUndo(mode, projectId, change, { onUndone } = {}) {
     },
     delete: async () => {
       const { ann } = change;
-      const res = await send(base, "POST", {
-        id: ann.id, targetType: ann.targetType, targetId: ann.targetId, bundleId: ann.bundleId, text: ann.text,
-        source: ann.source, timeSec: ann.timeSec, pin: ann.pin, quote: ann.quote,
-      });
+      const res = await send(`${base}/${encodeURIComponent(ann.id)}/restore`, "POST");
       return [res, tr("undoneNoteRestored")];
     },
   }[change.kind];

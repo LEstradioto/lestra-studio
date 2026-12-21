@@ -3,6 +3,21 @@
 All notable changes to Lestra Studio are documented in this file.
 Every entry is curated for public release and scanned by `npm run check:oss-boundary`.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Quiet Video Studio:** review videos on a distraction-free stage with inline pen, arrow, and box drawing directly on any paused frame, threaded one-level frame notes, synced transcripts that follow playback, revision switching with preserved playhead, and one-click final delivery ZIP downloads.
+- **Global Feedback Ready turn:** batch feedback across multiple projects and close one global turn from the header, with per-project thread routing, atomic turn history, partial-failure retry, and zero-noise CLI watching via `node bin/studio.mjs feedback --ready --json`.
+- **Opt-in Spatial Canvas (Beta) lens:** enable **Spatial Canvas (Beta)** from the System menu or open `?view=canvas` to reveal a `Stage | Canvas` switch in the header. Canvas renders the same live Design, Video, and Copy items as Stage on a spatial board with sticky notes, text labels, freehand/arrow/box ink, and per-project layout persistence in `.canvas-layout.json` while keeping all review decisions and notes synchronized in real time.
+- **On-demand band-alignment detail endpoint (`GET /api/projects/:id/bundles/:bundleId/items/:itemId/detail`):** keeps large visual-regression snapshots lean by deferring full band-slice geometry until alignment is active while preserving band counts, `ΔY`, and `detailHash` revision tracking in the compact state summary.
+
+### Performance & Fixed
+- **Eliminated intermittent multi-second lag on Approval and Pagination (Mac and iPad):**
+  - Added built-in `node:zlib` gzip compression on `/api/state`, streaming SSE `/api/events`, and UI static assets, plus `?ifRevision=&ifUiVersion=` short-circuiting (`{ unchanged: true }`) and compact transport projection for large bundles (>16 items), shrinking large multi-project `/api/state` payloads by >25x on the wire.
+  - Added stat-validated LRU caches (`FILE_HASH_CACHE`, `SPEC_CACHE`, `videoHashCache`) using nanosecond `ino`/`size`/`mtimeNs`/`ctimeNs` tokens and per-project disk-fingerprinted queue caching with manifest-race guards, eliminating idle polling CPU spikes and synchronous event-loop stalls.
+  - Added multi-tab shared SSE (`packages/web/core/live-sync.mjs`) via Web Locks + `BroadcastChannel` with heartbeats, suspended-leader `{ steal: true }` failover (for iPad Safari and background tabs), `AbortController` lock cleanup, and backpressure-coalesced server SSE streams that destroy stalled TCP sockets on timeout, eliminating HTTP/1.1 6-socket per-origin deadlocks when opening many tabs.
+  - Eliminated duplicate `GET /api/state` refetches after Design approvals, guarded out-of-order HTTP responses and `ui.pendingState` with monotonic `serverInstanceId` + `stateSeq`, protected active mouse/touch presses and drags from mid-interaction SSE DOM replacement, memoized `buildEvalSignal`, reused the Design filmstrip DOM with delegated click/hover listeners, and prioritized `+1` item preloading over previous-round archives.
+
 ## [0.3.1] - 2026-12-18
 
 ### Fixed

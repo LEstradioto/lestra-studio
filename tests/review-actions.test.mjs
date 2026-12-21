@@ -1,50 +1,11 @@
 import assert from "node:assert/strict";
-import { createRequire } from "node:module";
 import test from "node:test";
 import { addAnnotation } from "../packages/core/annotations.mjs";
 import { createProject } from "../packages/core/projects.mjs";
 import { createRecording } from "../packages/core/recordings.mjs";
 import { upsertText } from "../packages/core/texts.mjs";
 import { upsertReel } from "../packages/core/reels.mjs";
-import { acmeServer } from "./acme-server.mjs";
-
-const project = "acme-demo";
-const reelId = "reel-launch-hook";
-const textId = "landing-hero-copy";
-
-async function review(t, provider) {
-  const { origin, projectsDir } = await acmeServer(t, provider);
-  const { chromium } = createRequire(import.meta.url)(process.env.LESTRA_PLAYWRIGHT_PATH || "playwright");
-  const browser = await chromium.launch({ headless: true });
-  const errors = [];
-  t.after(async () => {
-    await browser.close();
-    assert.deepEqual(errors, []);
-  });
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-  page.setDefaultTimeout(8000);
-  page.on("pageerror", error => errors.push(error.message));
-  const api = origin + "/api/projects/" + project;
-  const read = async () => (await (await fetch(origin + "/api/state")).json()).projects[0];
-  const open = async (mode, id) => {
-    const key = mode === "texts" ? "text" : "reel";
-    await page.goto(`${origin}/?project=${project}&mode=${mode}&${key}=${encodeURIComponent(id)}`);
-    await page.waitForSelector(mode === "texts" ? "#btnTextApprove" : "#reelPlayer");
-  };
-  async function action(method, path, trigger, status = 200) {
-    const [response] = await Promise.all([
-      page.waitForResponse(r => r.request().method() === method && r.url() === api + path),
-      trigger(),
-    ]);
-    const request = response.request();
-    assert.equal(request.headers()["content-type"], "application/json");
-    const result = await response.json();
-    assert.equal(response.status(), status, result.error);
-    t.diagnostic(`${method} ${path} ${status}`);
-    return { result, body: request.postDataJSON() };
-  }
-  return { origin, page, api, read, open, action, projectsDir };
-}
+import { project, reelId, textId, review } from "./review-browser.mjs";
 
 for (const mode of ["reels", "texts"]) {
   test(`Chromium: ${mode} Undo stays bound to the displayed revision even after SSE advances it`, async t => {
@@ -70,7 +31,8 @@ for (const mode of ["reels", "texts"]) {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(replacement),
     });
     assert.equal(response.status, 201);
-    await page.locator(".round-callout-title").filter({ hasText: /r2/i }).first().waitFor({ state: "attached" });
+    if (reel) await page.locator('#reelPlayerWrap[data-round="2"]').waitFor();
+    else await page.locator(".round-callout-title").filter({ hasText: /r2/i }).first().waitFor({ state: "attached" });
     await decide("Control+z", reel ? "ready_for_final" : "approved", 409);
     await page.locator("#toast.show").filter({ hasText: "Review the latest version" }).waitFor();
     const current = (await read())[mode].find(item => item.id === id);
@@ -229,204 +191,6 @@ test("Chromium: clicking an active decision toggles it back to blank in Design, 
   assert.equal((await read()).texts.find(d => d.id === textId).decision, "approved");
   await action("PATCH", "/texts/" + textId, () => page.click("#btnTextApprove"));
   assert.equal((await read()).texts.find(d => d.id === textId).decision, "pending");
-});
-
-test("Chromium: Videos Space pauses without stealing focus, Enter opens and focuses note, Esc returns to video, I toggles panel", async t => {
-  const { page, open, read, projectsDir } = await review(t);
-  upsertReel(project, { id: "reel-second-clip", title: "Second clip", script: "Second clip script" }, projectsDir);
-  await open("reels", reelId);
-  await page.evaluate(() => {
-    const v = document.getElementById("reelPlayer");
-    if (v) v.muted = true;
-  });
-
-  // Space starts playback, Space again pauses without opening the drawer or focusing #reelNoteInput
-  await page.keyboard.press("Space");
-  await page.waitForFunction(() => {
-    const v = document.getElementById("reelPlayer");
-    return Boolean(v && !v.paused);
-  });
-  await page.keyboard.press("Space");
-  await page.waitForFunction(() => {
-    const v = document.getElementById("reelPlayer");
-    return Boolean(v && v.paused);
-  });
-  const afterPause = await page.evaluate(() => ({
-    drawerOpen: Boolean(document.getElementById("reelStageRoot")?.classList.contains("drawer-open")),
-    activeId: document.activeElement?.id || "",
-  }));
-  assert.equal(afterPause.drawerOpen, false);
-  assert.notEqual(afterPause.activeId, "reelNoteInput");
-
-  // Space resumes cleanly and ArrowRight/ArrowLeft still navigate reels right after pause
-  await page.keyboard.press("Space");
-  await page.waitForFunction(() => !document.getElementById("reelPlayer")?.paused);
-  await page.keyboard.press("Space");
-  await page.waitForFunction(() => Boolean(document.getElementById("reelPlayer")?.paused));
-
-  await page.keyboard.press("ArrowRight");
-  await page.waitForFunction((id) => document.getElementById("reelIdMeta")?.textContent?.trim() !== id, reelId);
-  await page.keyboard.press("ArrowLeft");
-  await page.waitForFunction((id) => document.getElementById("reelIdMeta")?.textContent?.trim() === id, reelId);
-
-  // Enter pauses (if playing), opens drawer, and focuses #reelNoteInput without changing status
-  const statusBefore = (await read()).reels.find((r) => r.id === reelId).status;
-  await page.keyboard.press("Enter");
-  await page.waitForFunction(() =>
-    document.getElementById("reelStageRoot")?.classList.contains("drawer-open") &&
-    document.activeElement?.id === "reelNoteInput"
-  );
-  assert.equal((await read()).reels.find((r) => r.id === reelId).status, statusBefore);
-
-  // Esc blurs #reelNoteInput back to video controls, and I cleanly toggles the drawer closed then open without stealing focus
-  await page.keyboard.press("Escape");
-  await page.waitForFunction(() => document.activeElement?.id !== "reelNoteInput");
-  await page.keyboard.press("i");
-  await page.waitForFunction(() => !document.getElementById("reelStageRoot")?.classList.contains("drawer-open"));
-  await page.keyboard.press("i");
-  await page.waitForFunction(() => document.getElementById("reelStageRoot")?.classList.contains("drawer-open"));
-  assert.notEqual(await page.evaluate(() => document.activeElement?.id || ""), "reelNoteInput");
-});
-
-test("Chromium: press-and-hold on any video player accelerates to 2x and restores cleanly on release", async t => {
-  const { page, open } = await review(t);
-  await open("reels", reelId);
-  await page.waitForFunction(() => {
-    const v = document.getElementById("reelPlayer");
-    return Boolean(v && v.readyState >= 1);
-  });
-  await page.click("#btnReelSpeed");
-  await page.evaluate(async () => {
-    const v = document.getElementById("reelPlayer");
-    v.muted = true;
-    v.loop = true;
-    await v.play();
-  });
-
-  const box = await page.locator("#reelPlayer").boundingBox();
-  assert.ok(box && box.width > 50 && box.height > 80);
-  const cx = box.x + box.width / 2;
-  const cy = box.y + box.height * 0.4;
-
-  // 1. Playing at 1.25x: hold >= 260ms -> 2x + pill visible; release -> restores 1.25x and stays playing
-  await page.mouse.move(cx, cy);
-  await page.mouse.down();
-  await page.waitForFunction(() => {
-    const v = document.getElementById("reelPlayer");
-    const pill = document.getElementById("videoHoldSpeedPill");
-    return v?.playbackRate === 2 && pill?.classList.contains("show");
-  });
-  const duringPlayHold = await page.evaluate(() => ({
-    paused: document.getElementById("reelPlayer").paused,
-    rate: document.getElementById("reelPlayer").playbackRate,
-    pill: document.getElementById("videoHoldSpeedPill")?.textContent?.trim() || "",
-  }));
-  assert.equal(duringPlayHold.paused, false);
-  assert.equal(duringPlayHold.rate, 2);
-  assert.match(duringPlayHold.pill, /2×/);
-
-  await page.mouse.up();
-  await page.waitForTimeout(180);
-  const afterPlayHold = await page.evaluate(() => ({
-    paused: document.getElementById("reelPlayer").paused,
-    rate: document.getElementById("reelPlayer").playbackRate,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  assert.equal(afterPlayHold.rate, 1.25);
-  assert.equal(afterPlayHold.pillShown, false);
-  assert.equal(afterPlayHold.paused, false, "Releasing 2x hold on a playing video must NOT pause it");
-
-  // 2. Paused video: hold >= 260ms -> plays at 2x; release -> restores rate and pauses again
-  await page.evaluate(() => {
-    const v = document.getElementById("reelPlayer");
-    v.pause();
-  });
-  await page.mouse.move(cx, cy);
-  await page.mouse.down();
-  await page.waitForFunction(() => {
-    const v = document.getElementById("reelPlayer");
-    return v && !v.paused && v.playbackRate === 2;
-  });
-  await page.mouse.up();
-  await page.waitForTimeout(180);
-  const afterPausedHold = await page.evaluate(() => ({
-    paused: document.getElementById("reelPlayer").paused,
-    rate: document.getElementById("reelPlayer").playbackRate,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  assert.equal(afterPausedHold.rate, 1.25);
-  assert.equal(afterPausedHold.paused, true, "Releasing 2x hold on a paused video must pause it again");
-  assert.equal(afterPausedHold.pillShown, false);
-
-  // 3. Bottom native controls zone must NOT trigger 2x hold
-  const bottomY = box.y + box.height - 16;
-  await page.mouse.move(cx, bottomY);
-  await page.mouse.down();
-  await page.waitForTimeout(340);
-  const inControlsHold = await page.evaluate(() => ({
-    rate: document.getElementById("reelPlayer").playbackRate,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  await page.mouse.up();
-  assert.equal(inControlsHold.rate, 1.25);
-  assert.equal(inControlsHold.pillShown, false);
-
-  // 4. Other <video controls> players (e.g. .rec-player) get the exact same 2x hold behavior
-  await page.evaluate(async () => {
-    const src = document.getElementById("reelPlayer").currentSrc;
-    const recV = document.createElement("video");
-    recV.id = "testRecPlayer";
-    recV.className = "rec-player";
-    recV.controls = true;
-    recV.muted = true;
-    recV.loop = true;
-    recV.src = src;
-    recV.style.cssText = "position:fixed;top:80px;left:80px;width:320px;height:200px;z-index:20;";
-    document.body.appendChild(recV);
-    await new Promise((r) => recV.addEventListener("loadedmetadata", r, { once: true }));
-    await recV.play();
-  });
-  const recBox = await page.locator("#testRecPlayer").boundingBox();
-  await page.mouse.move(recBox.x + recBox.width / 2, recBox.y + recBox.height * 0.35);
-  await page.mouse.down();
-  await page.waitForFunction(() => document.getElementById("testRecPlayer")?.playbackRate === 2);
-  await page.mouse.up();
-  await page.waitForTimeout(180);
-  const afterRecHold = await page.evaluate(() => ({
-    rate: document.getElementById("testRecPlayer").playbackRate,
-    paused: document.getElementById("testRecPlayer").paused,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  assert.equal(afterRecHold.rate, 1);
-  assert.equal(afterRecHold.paused, false);
-  assert.equal(afterRecHold.pillShown, false);
-
-  // 5. Quick click (< 260ms) stays native (toggles play/pause without 2x), and dragging > 10px cancels hold
-  await page.mouse.click(recBox.x + recBox.width / 2, recBox.y + recBox.height * 0.35);
-  await page.waitForTimeout(80);
-  const afterQuickClick = await page.evaluate(() => ({
-    paused: document.getElementById("testRecPlayer").paused,
-    rate: document.getElementById("testRecPlayer").playbackRate,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  assert.equal(afterQuickClick.paused, true, "Quick click on video must keep native toggle");
-  assert.equal(afterQuickClick.rate, 1);
-  assert.equal(afterQuickClick.pillShown, false);
-
-  // Dragging away before 260ms cancels the hold timer
-  await page.mouse.move(recBox.x + recBox.width / 2, recBox.y + recBox.height * 0.35);
-  await page.mouse.down();
-  await page.mouse.move(recBox.x + recBox.width / 2 + 24, recBox.y + recBox.height * 0.35);
-  await page.waitForTimeout(320);
-  const afterDragCancel = await page.evaluate(() => ({
-    paused: document.getElementById("testRecPlayer").paused,
-    rate: document.getElementById("testRecPlayer").playbackRate,
-    pillShown: Boolean(document.getElementById("videoHoldSpeedPill")?.classList.contains("show")),
-  }));
-  await page.mouse.up();
-  assert.equal(afterDragCancel.paused, true);
-  assert.equal(afterDragCancel.rate, 1);
-  assert.equal(afterDragCancel.pillShown, false);
 });
 
 test("Chromium: live stage recording streams incrementally to disk and finalizes cleanly without 10-minute cut", async t => {

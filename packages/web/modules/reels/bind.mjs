@@ -1,8 +1,8 @@
 import { bucketOf } from "../../core/buckets.mjs";
-import { applyState, refreshState, renderAll } from "../../core/runtime.mjs";
+import { renderAll } from "../../core/runtime.mjs";
 import { t as tr, tCount as trCount } from "../../core/i18n.mjs";
 // Event wiring for the rendered Vídeos view: players, compare controls, notes drawer and resize.
-import { STATUS_LABEL, esc, projPath, send, toast, ui } from "../../core/context.mjs";
+import { STATUS_LABEL, esc, toast, ui } from "../../core/context.mjs";
 import { undoLast } from "../../core/undo.mjs";
 import { exitUpdatesQueue } from "../../core/updates-queue.mjs";
 import { openCommandPalette } from "../../shell/command-palette.mjs";
@@ -20,6 +20,7 @@ import {
   syncReelHeatPlayhead,
 } from "./compare.mjs";
 import { closeFrameAnnotator, openReelFrameAnnotator } from "./frame-annotator.mjs";
+import { mountReelDraw } from "./inline-draw.mjs";
 import {
   ensureReelLiveNoteBound, finalizeReelLiveNote, flushActiveReelNoteAutoSave, flushPendingReelStateIfSafe,
   openReelLiveNoteTimePin, reelLiveNote, scheduleReelNoteAutoSave, setReelDrawer, syncReelLiveTimeChip,
@@ -28,6 +29,7 @@ import {
   openReelLiveNoteForAdjust, cycleReelSpeed, decideReel, filteredReels, gotoReel, seekReel,
   startReelVoiceDictationWithAdjust, stepReelFrame, toggleReelPlay,
 } from "./playback.mjs";
+import { bindReelReview, postReelComposer, syncNoteStrip, syncShapesOverlay, syncTranscriptActive } from "./review-bind.mjs";
 import { buildReelStripFramesHtml, classifyVideoAspect, mediaRel, reelAspectCache } from "./view.mjs";
 
 let reelResizeBound = false;
@@ -215,10 +217,11 @@ export function bindReels(proj) {
         wrap.classList.add(info.shape);
         wrap.style.setProperty("--vid-ar", info.arCss);
       }
-      const hb = document.getElementById("reelHeatBar");
-      if (hb) {
-        hb.classList.remove("landscape", "square", "portrait");
-        hb.classList.add(info.shape);
+      for (const id of ["reelHeatBar"]) {
+        const bar = document.getElementById(id);
+        if (!bar) continue;
+        bar.classList.remove("landscape", "square", "portrait");
+        bar.classList.add(info.shape);
       }
       requestAnimationFrame(syncReelHeatBarWidth);
     };
@@ -227,6 +230,7 @@ export function bindReels(proj) {
       pv.playbackRate = getHoldPlaybackRate(pv) ?? ui.reelSpeed;
       applyVideoAspect();
       syncReelHeatPlayhead();
+      syncNoteStrip();
       if (reelCompare.mode === "diff") scheduleReelDiffRender();
     };
     if (pv.videoWidth > 0 && pv.videoHeight > 0) {
@@ -237,12 +241,21 @@ export function bindReels(proj) {
     pv.ontimeupdate = () => {
       syncReelLiveTimeChip();
       syncReelHeatPlayhead();
+      syncNoteStrip();
+      syncTranscriptActive(pv.currentTime || 0);
       if (prevV && reelCompare.mode !== "after") {
         syncPrevPlayerTime(pv.currentTime || 0);
         if (reelCompare.mode === "diff") scheduleReelDiffRender({ throttleMs: 120 });
       }
     };
     pv.onplay = () => {
+      if (ui.reelDrawing) {
+        // Shapes belong to the paused frame; playing would slide the picture out from under them.
+        pv.pause();
+        toast(tr("finishDrawingToPlay"));
+        return;
+      }
+      syncShapesOverlay();
       pv.playbackRate = getHoldPlaybackRate(pv) ?? ui.reelSpeed;
       if (reelLiveNote.annId) finalizeReelLiveNote({ clearInput: true });
       const activeTa = document.getElementById("reelNoteInput");
@@ -265,14 +278,17 @@ export function bindReels(proj) {
     };
     pv.onseeking = () => {
       syncReelHeatPlayhead();
+      syncNoteStrip();
       if (prevV && reelCompare.mode !== "after") {
         syncPrevPlayerTime(pv.currentTime || 0, { force: true });
       }
     };
     pv.onseeked = () => {
-      if (reelLiveNote.created && !document.activeElement?.isSameNode?.(document.getElementById("reelNoteInput"))) {
+      if (!ui.reelDrawing && reelLiveNote.created && !document.activeElement?.isSameNode?.(document.getElementById("reelNoteInput"))) {
         finalizeReelLiveNote({ clearInput: true });
       }
+      syncShapesOverlay();
+      syncTranscriptActive(pv.currentTime || 0);
       syncReelLiveTimeChip();
       syncReelHeatPlayhead();
       if (prevV && reelCompare.mode !== "after") {
@@ -503,10 +519,10 @@ export function bindReels(proj) {
       const existing = document.getElementById("reelStripFrames");
       if (reelCompare.stripFramesOpen) {
         if (!existing && stripFrames.length) {
-          const timesRow = document.getElementById("reelTimesRow");
+          const anchor = document.getElementById("reelHeatBar") || document.getElementById("reelUnder");
           const html = buildReelStripFramesHtml(proj.id, stripFrames);
-          if (timesRow && html) {
-            timesRow.insertAdjacentHTML("afterend", html);
+          if (anchor && html) {
+            anchor.insertAdjacentHTML("afterend", html);
             bindJumpButtons(document.getElementById("reelStripFrames"));
           }
         }
@@ -541,17 +557,10 @@ export function bindReels(proj) {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
-        const hadContent = Boolean(noteTa.value.trim() || reelLiveNote.created || reelLiveNote.dirty);
-        if (!hadContent) return;
-        finalizeReelLiveNote({ clearInput: true, blur: true });
-        toast(tr("noteDoneReadyForTheNext"));
+        postReelComposer();
       }
     };
   }
-  document.getElementById("btnNewReelNote")?.addEventListener("click", () => {
-    finalizeReelLiveNote({ clearInput: true });
-    document.getElementById("reelNoteInput")?.focus();
-  });
   document.getElementById("btnVoiceReel")?.addEventListener("click", () => startReelVoiceDictationWithAdjust());
   document.getElementById("btnDictateReelNote")?.addEventListener("click", () => startReelVoiceDictationWithAdjust());
   document.getElementById("btnReelAnnotateFrame")?.addEventListener("click", () => openReelFrameAnnotator());
@@ -563,12 +572,6 @@ export function bindReels(proj) {
   });
   document.getElementById("btnReelInfo")?.addEventListener("click", () => setReelDrawer(!ui.reelPanelOpen));
   document.getElementById("btnUndoReel")?.addEventListener("click", () => undoLast("reels"));
-  document.getElementById("btnReRender")?.addEventListener("click", async () => {
-    const res = await send(projPath(proj, `/reels/${encodeURIComponent(ui.reelId)}/render-draft`), "POST");
-    toast(tr("regeneratingDraft"));
-    if (res?.state) applyState(res.state, { force: true });
-    else await refreshState();
-  });
   main.querySelectorAll("[data-reel-st]").forEach((b) => {
     b.onclick = () => {
       if (b.id === "btnReelFinal") setToolsOpen(false);
@@ -577,9 +580,9 @@ export function bindReels(proj) {
   });
   main.querySelectorAll("[data-reel-edit]").forEach((card) => {
     card.addEventListener("click", (ev) => {
-      if (ev.target.closest("button, a, audio")) return;
+      if (ev.target.closest("button, a, audio, textarea, .rn-replies, .rn-reply-form")) return;
       const ann = (proj.annotations || []).find((a) => a.id === card.dataset.reelEdit);
-      if (!ann) return;
+      if (!ann || ui.reelDrawing) return;
       flushActiveReelNoteAutoSave();
       const v = player();
       if (v && ann.timeSec !== null && ann.timeSec !== undefined) {
@@ -617,4 +620,6 @@ export function bindReels(proj) {
       sourceMeta: { sourceThreadId: activeReel?.sourceThreadId || "", callbackUrl: activeReel?.callbackUrl || "" },
     });
   }
+  bindReelReview(proj);
+  mountReelDraw(proj);
 }

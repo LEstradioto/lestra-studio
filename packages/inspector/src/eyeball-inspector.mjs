@@ -416,10 +416,12 @@ export class EyeballInspector extends withAutoPanic(withInteractions(withLayout(
         this._state.zoom = 1;
       }
       // Auto-enable bands when shift >= 8px with high confidence (only when Columns are not active)
-      const manifest = this._activeBands();
+      const rawBands = this._rawActiveBands();
+      const autoNetDelta = Number(rawBands?.netDeltaHeight ?? rawBands?.totalDeltaY ?? ((Number(rawBands?.heightB ?? rawBands?.afterHeight ?? 0) || 0) - (Number(rawBands?.heightA ?? rawBands?.beforeHeight ?? 0) || 0))) || 0;
+      const autoMatchedRatio = Number(rawBands?.matchedRatio ?? rawBands?.eliminatedFalseDiffRatio ?? 0) || 0;
       this._state.bands = state?.bands !== undefined
         ? Boolean(state.bands && !this._state.columns)
-        : Boolean(!this._state.columns && manifest && Math.abs(manifest.netDeltaHeight || 0) >= 8 && (manifest.matchedRatio ?? 1) >= 0.5);
+        : Boolean(!this._state.columns && this._hasBandsCapability() && Math.abs(autoNetDelta) >= 8 && autoMatchedRatio >= 0.5);
     } else if (item && !state) {
       if (item.anchorId) this._state.anchorId = item.anchorId;
       if (item.selectedVariant && !this._state.candidateId) this._state.candidateId = item.selectedVariant;
@@ -532,7 +534,7 @@ export class EyeballInspector extends withAutoPanic(withInteractions(withLayout(
       refLabel: pair.refLabel,
       candLabel: pair.candLabel,
       columnLayout: this._columnLayout,
-      hasBandsData: Boolean(this._activeBands()?.bands?.length),
+      hasBandsData: this._hasBandsCapability(),
       hasDiffMask: Boolean(pair.diffUrl),
     };
   }
@@ -630,7 +632,7 @@ export class EyeballInspector extends withAutoPanic(withInteractions(withLayout(
   }
 
   toggleBands() {
-    if (!this._activeBands()?.bands?.length) {
+    if (!this._hasBandsCapability()) {
       this._emit("eyeball-change", { state: this.getState(), reason: "bands-unavailable" });
       return false;
     }

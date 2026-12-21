@@ -5,7 +5,7 @@ import { listReels, updateReelStatus } from "../core/reels.mjs";
 import { listTexts, setTextLifecycle } from "../core/texts.mjs";
 import { sendJson } from "./http.mjs";
 
-function callbackTarget(config, hints) {
+export function callbackTarget(config, hints) {
   const url = config.agentCallbackUrl && new URL(config.agentCallbackUrl);
   if (url && (!["http:", "https:"].includes(url.protocol) || url.username || url.password)) {
     throw new Error("Invalid agent callback configuration");
@@ -17,7 +17,7 @@ function callbackTarget(config, hints) {
   return url;
 }
 
-async function deliver(url, token, payload) {
+export async function deliver(url, token, payload) {
   const headers = { "Content-Type": "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(url, {

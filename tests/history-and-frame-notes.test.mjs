@@ -85,7 +85,7 @@ test("frames preserve bounded stroke summaries and survive edits, replacement an
   assert.equal(feedback().frameImagePath, null);
   assert.equal(saveAnnotationFrame("demo", "note", jpeg, root), "note.jpg");
   deleteAnnotation("demo", "note", root);
-  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(fs.readdirSync(dir), ["note.jpg"], "Undo retains the image");
   assert.equal(addAnnotation("demo", { frameDataUrl: url(png) }, root).text, "Frame anotado");
   const plain = addAnnotation("demo", { text: "plain" }, root);
   assert.equal(plain.frameFile, null);

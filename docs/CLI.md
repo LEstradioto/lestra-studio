@@ -81,7 +81,7 @@ Verdicts are `approve`, `review` or `caution`. The reviewer decides. Batch appro
 
 | Command | Effect |
 | --- | --- |
-| `node bin/studio.mjs feedback --project <id> [--all] [--json]` | Read `feedbackRevision`, design decisions, eligible baseline promotions, reel statuses, text decisions, open annotations (including `frameImagePath`), and open recordings (`preferredAgentPath`, `keyframes`, `preferredMediaPath`). |
+| `node bin/studio.mjs feedback --project <id> [--all] [--ready] [--json]` | Read `feedbackRevision`, design decisions, eligible baseline promotions, reel statuses, text decisions, open annotations (including `frameImagePath`), and open recordings (`preferredAgentPath`, `keyframes`, `preferredMediaPath`). Pass `--ready` to return only work committed through a Global Feedback Ready turn (ideal for durable delta watchers). |
 | `node bin/studio.mjs recordings <project> [--json]` | List active review recordings and their `agent-packet.json` paths. |
 | `node bin/studio.mjs resolve --project <id> --annotation <annId> [--promote]` | Resolve an annotation. Pass `--promote` to append the rule to the project's taste rules. |
 | `node bin/studio.mjs set-lifecycle --project <id> (--review <bundleId> \| --text <textId>) --state <open\|submitted\|resolved>` | Update a design bundle or text document lifecycle state. |

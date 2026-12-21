@@ -15,6 +15,7 @@ import { gotoUpdatesQueueEdge, isUpdatesQueueActive, stepUpdatesQueue } from "..
 import { triggerStripPeek } from "../../ui/filmstrip.mjs";
 import { reelCompare, scheduleReelDiffRender, syncPrevPlayerTime, syncReelHeatPlayhead } from "./compare.mjs";
 import { closeFrameAnnotator } from "./frame-annotator.mjs";
+import { activeVersion, isLatestVersion, reelFps, reelVersions } from "./review-state.mjs";
 
 export function pushReelStatusUndo(mode, change, prevStatus) {
   return pushUndo({
@@ -87,9 +88,13 @@ export function gotoReelEdge(edge) {
 }
 
 export function toggleReelPlay() {
-  const v = document.getElementById("reelPlayer");
+  const v = document.getElementById("reelPlayer") || document.getElementById("reelDeliveryPlayer");
   if (!v) return;
   if (v.paused) {
+    if (ui.reelDrawing) {
+      toast(tr("finishDrawingToPlay"));
+      return;
+    }
     if (reelLiveNote.annId) finalizeReelLiveNote({ clearInput: true });
     v.play().catch(() => {});
   } else {
@@ -115,7 +120,7 @@ export function stepReelFrame(deltaFrames) {
   if (!v.paused) v.pause();
   const prev = document.getElementById("reelPrevPlayer");
   if (prev && !prev.paused) prev.pause();
-  seekReel(deltaFrames / 30);
+  seekReel(deltaFrames / reelFps((currentProject()?.reels || []).find((r) => r.id === ui.reelId)));
 }
 
 export function cycleReelSpeed() {
@@ -162,6 +167,10 @@ export async function decideReel(status, { quiet = false, silentConflict = false
   const proj = currentProject();
   const active = runtime.displayedReview;
   if (!proj || !active || active.id !== ui.reelId) return false;
+  if (!isLatestVersion(active, activeVersion(active))) {
+    toast(tr("latestCutRequired", { version: reelVersions(active).at(-1).version }));
+    return false;
+  }
   if (status === active.status && status !== "draft") {
     status = status === "ready_for_final" ? "approved_draft" : "draft";
   }

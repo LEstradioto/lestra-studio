@@ -4,9 +4,12 @@
 @import "./styles/design.css";
 @import "./styles/dock.css";
 @import "./styles/reels.css";
+@import "./styles/reels-review.css";
 @import "./styles/texts.css";
 @import "./styles/views.css";
 @import "./styles/recorder.css";
 @import "./styles/layout.css";
 @import "./styles/overlays.css";
 @import "./styles/interaction.css";
+@import "./styles/feedback-ready.css";
+@import "./styles/canvas.css";

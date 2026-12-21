@@ -14,6 +14,8 @@ export const AUTO_PANIC_MS = 250;
 /* ───────── Shared mutable runtime ───────── */
 export const runtime = {
   sseConnected: false,
+  pointerDownInMain: false,
+  reusableDesignStripSig: "",
   isIntentionalReload: false,
   initialSessionApplied: false,
   pendingDeepLink: null,
@@ -257,16 +259,22 @@ export function parseUrlDeepLink(rawUrl = null) {
     const filter = pick("filter", "status");
     const drawerRaw = pick("drawer");
     const drawer = drawerRaw ? (drawerRaw === "1" || drawerRaw.toLowerCase() === "true") : null;
-    let mode = normalizeMode(pick("mode", "view", "tab", "m"));
+    const timeRaw = pick("t", "time");
+    const time = timeRaw && Number.isFinite(Number(timeRaw)) && Number(timeRaw) >= 0 ? Number(timeRaw) : null;
+    const rev = Number(pick("rev")) || null;
+    // `view=canvas|stage` picks the lens. Any other `view` value stays the older alias for `mode`.
+    const viewRaw = pick("view").toLowerCase();
+    const view = viewRaw === "canvas" || viewRaw === "stage" ? viewRaw : "";
+    let mode = normalizeMode(view ? pick("mode", "tab", "m") : pick("mode", "view", "tab", "m"));
     if (!mode) {
       if (review || item) mode = "design";
       else if (reel) mode = "reels";
       else if (text) mode = "texts";
     }
-    const hasAny = Boolean(project || mode || review || item || reel || text || filter || drawer !== null);
-    return { hasAny, project, mode, review, item, reel, text, filter, drawer };
+    const hasAny = Boolean(project || mode || review || item || reel || text || filter || drawer !== null || view);
+    return { hasAny, project, mode, review, item, reel, text, filter, drawer, time, rev, view };
   } catch {
-    return { hasAny: false, project: "", mode: "", review: "", item: "", reel: "", text: "", filter: "", drawer: null };
+    return { hasAny: false, project: "", mode: "", review: "", item: "", reel: "", text: "", filter: "", drawer: null, time: null, rev: null, view: "" };
   }
 }
 
@@ -290,6 +298,7 @@ export const ui = {
   state: null,
   projectId: runtime.pendingDeepLink.project || safeGet("ls_project", ""),
   mode: normalizeMode(runtime.pendingDeepLink.mode || safeGet("ls_mode", "design")) || "design",
+  view: runtime.pendingDeepLink.view === "canvas" ? "canvas" : "stage", // stage (carousel) | canvas (opt-in lens)
   mobileProjOpen: false,
   toolsOpen: false,
   sysOpen: false,
@@ -349,6 +358,7 @@ export const ui = {
   historyOpen: false,
   lightboxOpen: false,
   frameAnnotating: false,
+  reelDrawing: false, // inline drawing over the paused video, with the note composer still live
   singleKeyShortcuts: safeGet("ls_single_keys", "1") !== "0",
   decisionFrame: safeGet("ls_decision_frame", "1") !== "0",
   pinMode: false,
@@ -427,7 +437,9 @@ export function toast(msg) {
 }
 export async function req(p, opts = {}) {
   const method = String(opts.method || "GET").toUpperCase();
-  const urlPath = method === "GET" && p === "/api/state" ? `${p}${p.includes("?") ? "&" : "?"}_=${Date.now()}` : p;
+  const urlPath = method === "GET" && (p === "/api/state" || p.startsWith("/api/state?"))
+    ? `${p}${p.includes("?") ? "&" : "?"}_=${Date.now()}`
+    : p;
   if (method === "DELETE") {
     const headers = new Headers(opts.headers);
     headers.set("Content-Type", "application/json");

@@ -93,12 +93,112 @@ function normalizeVideoDiff(diff, dir) {
   };
 }
 
+const round3 = value => Math.round(value * 1000) / 1000;
+const label = (value, max = 120) => String(value ?? "").trim().slice(0, max);
+
+/** Optional synced transcript: `[{ start, end, speaker?, text }]`, sorted by start time. */
+export function normalizeTranscript(lines) {
+  if (!Array.isArray(lines)) return [];
+  return lines.slice(0, 2000)
+    .filter(line => line && Number.isFinite(line.start) && label(line.text, 2000))
+    .map(line => {
+      const start = Math.max(0, line.start);
+      const speaker = label(line.speaker, 80);
+      return {
+        start: round3(start), end: round3(Number.isFinite(line.end) && line.end > start ? line.end : start),
+        ...(speaker && { speaker }), text: label(line.text, 2000),
+      };
+    })
+    .sort((a, b) => a.start - b.start);
+}
+
+/** Optional revisions under one reel: `[{ version, label, video, durationSec, createdAt, note }]`. */
+export function normalizeVersions(list, rendersDir) {
+  if (!Array.isArray(list)) return [];
+  const byVersion = new Map();
+  for (const entry of list.slice(0, 64)) {
+    const version = Number(entry?.version);
+    if (!Number.isInteger(version) || version < 1 || version > 9999) continue;
+    const video = safeRenderRel(entry.video, rendersDir);
+    if (!video) continue;
+    byVersion.set(version, {
+      version, label: label(entry.label), video,
+      durationSec: Number.isFinite(entry.durationSec) ? Math.max(0, entry.durationSec) : null,
+      createdAt: label(entry.createdAt, 40) || null, note: label(entry.note, 400),
+    });
+  }
+  return [...byVersion.values()].sort((a, b) => a.version - b.version);
+}
+
+/** Optional final assets: `{ master4k, social1080p, captionsSrt, thumbnails: [{ label, file }] }`. */
+export function normalizeDelivery(delivery, rendersDir) {
+  if (!delivery || typeof delivery !== "object" || Array.isArray(delivery)) return null;
+  const file = ref => safeRenderRel(ref, rendersDir);
+  const thumbnails = (Array.isArray(delivery.thumbnails) ? delivery.thumbnails : []).slice(0, 24)
+    .filter(thumb => thumb && file(thumb.file))
+    .map((thumb, index) => ({ label: label(thumb.label, 80) || `Frame ${index + 1}`, file: thumb.file }));
+  const out = {
+    master4k: file(delivery.master4k), social1080p: file(delivery.social1080p),
+    captionsSrt: file(delivery.captionsSrt), thumbnails,
+  };
+  return out.master4k || out.social1080p || out.captionsSrt || thumbnails.length ? out : null;
+}
+
+function reviewExtras(input, prev, rendersDir) {
+  const pick = (key, normalize, empty) => {
+    const value = normalize(input[key] !== undefined ? input[key] : prev[key], rendersDir);
+    return empty(value) ? {} : { [key]: value };
+  };
+  const fps = Number(input.fps ?? prev.fps);
+  return {
+    ...(Number.isFinite(fps) && fps >= 1 && fps <= 240 ? { fps: round3(fps) } : {}),
+    ...pick("transcript", normalizeTranscript, list => !list.length),
+    ...pick("versions", normalizeVersions, list => !list.length),
+    ...pick("delivery", normalizeDelivery, value => !value),
+    ...(prev.feedbackReadyAt ? { feedbackReadyAt: prev.feedbackReadyAt, feedbackReadyRound: prev.feedbackReadyRound ?? null } : {}),
+  };
+}
+
+function fileSize(file) {
+  return file ? fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0 : 0;
+}
+
+// What the UI needs to reveal each optional surface: which files exist and how large they are.
+function reviewReadiness(reel, rendersDir) {
+  const out = {};
+  const versions = normalizeVersions(reel.versions, rendersDir);
+  if (versions.length) out.versions = versions.map(v => ({ ...v, ready: Boolean(renderFile(rendersDir, v.video)) }));
+  const transcript = normalizeTranscript(reel.transcript);
+  if (transcript.length) out.transcript = transcript;
+  const delivery = normalizeDelivery(reel.delivery, rendersDir);
+  if (delivery) {
+    const sizes = {};
+    for (const ref of [delivery.master4k, delivery.social1080p, delivery.captionsSrt, ...delivery.thumbnails.map(t => t.file)]) {
+      const size = ref ? fileSize(renderFile(rendersDir, ref)) : 0;
+      if (size) sizes[ref] = size;
+    }
+    out.delivery = delivery;
+    out.deliverySizes = sizes;
+    out.deliveryReady = Object.keys(sizes).length > 0;
+  }
+  return out;
+}
+
 const videoHashCache = new Map();
+const VIDEO_HASH_CACHE_MAX = 1024;
 
 function videoFileDigest(file) {
-  const st = fs.statSync(file);
+  const st = fs.statSync(file, { bigint: true });
   const cached = videoHashCache.get(file);
-  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) {
+  if (
+    cached &&
+    cached.size === st.size &&
+    cached.mtimeNs === st.mtimeNs &&
+    cached.ctimeNs === st.ctimeNs &&
+    cached.ino === st.ino
+  ) {
+    videoHashCache.delete(file);
+    videoHashCache.set(file, cached);
     return cached.digest;
   }
   const hash = createHash("sha256");
@@ -111,8 +211,11 @@ function videoFileDigest(file) {
     fs.closeSync(fd);
   }
   const digest = hash.digest("hex");
-  if (videoHashCache.size > 512) videoHashCache.clear();
-  videoHashCache.set(file, { size: st.size, mtimeMs: st.mtimeMs, digest });
+  if (cached) videoHashCache.delete(file);
+  else if (videoHashCache.size >= VIDEO_HASH_CACHE_MAX) {
+    videoHashCache.delete(videoHashCache.keys().next().value);
+  }
+  videoHashCache.set(file, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, digest });
   return digest;
 }
 
@@ -176,6 +279,7 @@ export function listReels(projectId, rootDir = PROJECTS_DIR) {
       previousRoundVideo,
       previousRoundReady: Boolean(renderFile(rendersDir, previousRoundVideo)),
       videoDiff: normalizeVideoDiff(r.videoDiff, rendersDir),
+      ...reviewReadiness(r, rendersDir),
       compliance: checkCompliance(proj, fullText),
     };
   });
@@ -222,6 +326,7 @@ function writeReel(projectId, input, dir, rootDir, humanEdit = false) {
   };
 
   const rendersDir = path.join(path.dirname(dir), "renders");
+  Object.assign(next, reviewExtras(input, prev, rendersDir));
   if (idx >= 0) prev.contentHash ??= reelHash(prev, rendersDir);
   next.contentHash = reelHash(next, rendersDir);
   if (humanEdit) assertReviewedContent(prev, next.contentHash, prev.status ?? "draft", input);
@@ -270,6 +375,39 @@ export function updateReelStatus(projectId, reelId, patch, rootDir = PROJECTS_DI
     const found = readCatalogSnapshot(dir, "catalog").items.some(i => i.id === reelId);
     if (!found) throw new Error(`Reel not found: ${reelId}`);
     return writeReel(projectId, { ...patch, id: reelId }, dir, rootDir, true);
+  });
+}
+
+// Global turns stamp only reviewed rounds. A metadata write must not generate new feedback.
+export function stampFeedbackRounds(projectId, rounds, committedAt, rootDir = PROJECTS_DIR) {
+  if (!rounds.size) return;
+  const dir = reelsDir(projectId, rootDir);
+  withCatalogWrite(dir, () => {
+    const catalog = readCatalogSnapshot(dir, "catalog");
+    for (const reel of catalog.items) {
+      const round = rounds.get(reel.id);
+      if (round && round === (reel.round || 1)) {
+        Object.assign(reel, { feedbackReadyAt: committedAt, feedbackReadyRound: round });
+      }
+    }
+    writeJsonAtomic(path.join(dir, "catalog.json"), catalog);
+  });
+}
+
+/** Close the reviewer's round: stamp when feedback became ready, and flag an undecided draft for changes. */
+export function markReelFeedbackReady(projectId, reelId, rootDir = PROJECTS_DIR) {
+  const dir = reelsDir(projectId, rootDir);
+  return withCatalogWrite(dir, () => {
+    const catalog = readCatalogSnapshot(dir, "catalog");
+    const reel = catalog.items.find(r => r.id === reelId);
+    if (!reel) throw Object.assign(new Error(`Reel not found: ${reelId}`), { statusCode: 404 });
+    const now = new Date().toISOString();
+    reel.feedbackReadyAt = now;
+    reel.feedbackReadyRound = reel.round || 1;
+    if ((reel.status || "draft") === "draft") reel.status = "needs_changes";
+    reel.updatedAt = now;
+    writeJsonAtomic(path.join(dir, "catalog.json"), { ...catalog, updatedAt: now });
+    return listReels(projectId, rootDir).find(r => r.id === reelId);
   });
 }
 

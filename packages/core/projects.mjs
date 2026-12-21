@@ -370,6 +370,8 @@ export function createProject(input, rootDir = PROJECTS_DIR) {
     ...template,
     id,
     name: String(input.name || id).trim(),
+    ...(input.t3ThreadId && { t3ThreadId: String(input.t3ThreadId).trim() }),
+    ...(input.t3ThreadUrl && { t3ThreadUrl: String(input.t3ThreadUrl).trim() }),
     ...(input.dataDir ? { dataDir: input.dataDir } : {}),
     ...(Array.isArray(input.docs) ? { docs: input.docs } : {}),
     tagline: String(input.tagline || "").trim(),

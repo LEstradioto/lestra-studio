@@ -16,7 +16,7 @@ import { listBundles, loadBundle } from "./bundles-reader.mjs";
 export { roundFields, isUnread, seenFields, localAsset, SNAPSHOT_SUFFIXES, snapshotPaths } from "./bundles-schema.mjs";
 export { readBundleDecisions } from "./bundles-reader.mjs";
 export { setBundleItemSeen, saveBundleDecision, saveBundleGroupDecision, saveBundleBatchDecision } from "./bundles-decisions.mjs";
-export { listBundles, loadBundle } from "./bundles-reader.mjs";
+export { getWatchedBundleFiles, listBundles, loadBundle, loadBundleItemDetail } from "./bundles-reader.mjs";
 
 const PURGEABLE_MEDIA_DIRS = ["antes", "depois", "diffs", "_thumbs", "previews", PREVIOUS_IMAGES, CURRENT_IMAGES];
 

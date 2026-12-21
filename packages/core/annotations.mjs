@@ -7,6 +7,7 @@ import {
   withProjectFileLock,
   newId,
   readJsonLines,
+  writeJsonAtomic,
   writeJsonLinesAtomic,
 } from "./storage.mjs";
 import { appendTasteRule, projectDataDir, projectDir } from "./projects.mjs";
@@ -91,6 +92,21 @@ function removeFrame(projectId, fileName, rootDir) {
   if (file) fs.rmSync(file, { force: true });
 }
 
+const MAX_STROKE_POINTS = 96;
+const unit = n => Math.round(Math.max(0, Math.min(1, n)) * 10000) / 10000;
+
+// Optional compact vector path (normalized 0..1) so the UI can replay a shape over the paused frame.
+function strokePoints(points) {
+  if (!Array.isArray(points)) return null;
+  const valid = points.filter(p => p && typeof p === "object" && Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (valid.length < 2) return null;
+  const step = Math.max(1, (valid.length - 1) / (MAX_STROKE_POINTS - 1));
+  const kept = [];
+  for (let i = 0; kept.length < MAX_STROKE_POINTS && Math.round(i) < valid.length; i += step) kept.push(valid[Math.round(i)]);
+  kept[kept.length - 1] = valid[valid.length - 1];
+  return kept.map(p => ({ x: unit(p.x), y: unit(p.y) }));
+}
+
 function strokeSummaries(strokes) {
   if (!Array.isArray(strokes)) return null;
   return strokes.slice(0, 64).filter(s => s && typeof s === "object").map(s => {
@@ -100,11 +116,34 @@ function strokeSummaries(strokes) {
     else if (box && typeof box === "object") {
       bbox = Object.fromEntries(Object.entries(box).filter(([k, v]) => k.length <= 16 && Number.isFinite(v)).slice(0, 8));
     }
+    const points = strokePoints(s.points);
     return {
       tool: String(s.tool || "").slice(0, 32), color: String(s.color || "").slice(0, 32),
       pointsCount: Number.isSafeInteger(s.pointsCount) ? Math.max(0, s.pointsCount) : 0, bbox,
+      ...(points && { points }),
     };
   });
+}
+
+// Optional review-thread fields. Absent input leaves the stored note exactly as before.
+function threadFields(input, rows) {
+  const fields = {};
+  if (input.parentId != null && input.parentId !== "") {
+    const parent = rows.find(r => r.id === String(input.parentId));
+    if (!parent || parent.id === input.id || parent.targetType !== input.targetType || parent.targetId !== input.targetId ||
+        (parent.bundleId || null) !== input.bundleId) {
+      throw Object.assign(new Error("Parent annotation not found"), { statusCode: 400 });
+    }
+    // Threads stay one level deep: a reply to a reply joins the same thread.
+    fields.parentId = parent.parentId || parent.id;
+  }
+  const author = typeof input.author === "string" ? input.author.trim().slice(0, 80) : "";
+  if (author) fields.author = author;
+  const version = Number(input.reelVersion);
+  if (input.reelVersion != null && Number.isInteger(version) && version > 0 && version < 10000) fields.reelVersion = version;
+  const fps = Number(input.timecodeFps);
+  if (input.timecodeFps != null && Number.isFinite(fps) && fps >= 1 && fps <= 240) fields.timecodeFps = Math.round(fps * 1000) / 1000;
+  return fields;
 }
 
 function frameLabel(timeSec) {
@@ -163,10 +202,13 @@ export function listAnnotations(projectId, { targetType, targetId, status } = {}
 
 export function addAnnotation(projectId, input, rootDir = PROJECTS_DIR) {
   return withAnnotationsLock(projectId, rootDir, () => {
+    for (const key of ["id", "parentId"]) {
+      if (input[key] != null && (typeof input[key] !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(input[key]))) {
+        throw Object.assign(new Error("Invalid annotation " + key), { statusCode: 400 });
+      }
+    }
     const hasFrame = input.frameDataUrl != null;
     if (hasFrame && typeof input.frameDataUrl !== "string") throw invalidFrame("Expected a frame data URL");
-    const text = String(input.text || "").trim() || (hasFrame ? frameLabel(input.timeSec) : "");
-    if (!text) throw new Error("Annotation text is required");
     const filePath = annotationsPath(projectId, rootDir);
     const rows = readJsonLines(filePath);
     const quote = parseQuoteSelector(input.quote);
@@ -174,9 +216,25 @@ export function addAnnotation(projectId, input, rootDir = PROJECTS_DIR) {
     const id = input.id ? String(input.id) : newId("ann");
     const existingIdx = input.id ? rows.findIndex((r) => r.id === id) : -1;
     const previous = rows[existingIdx];
+    const text = (hasFrame && input.preserveText && previous?.text) ||
+      String(input.text || "").trim() || (hasFrame ? frameLabel(input.timeSec) : "");
+    if (!text) throw new Error("Annotation text is required");
+    const targetType = input.targetType === undefined ? previous?.targetType || "reel" : input.targetType;
+    if (!["project", "bundle", "bundle_item", "text_doc", "reel"].includes(targetType)) {
+      throw Object.assign(new Error("Invalid annotation targetType"), { statusCode: 400 });
+    }
+    const targetId = targetType === "project" ? projectId : String(input.targetId ?? previous?.targetId ?? "");
+    const bundleId = input.bundleId ? String(input.bundleId) : previous?.bundleId ?? null;
     const frameStrokes = hasFrame || input.frameStrokes !== undefined
       ? strokeSummaries(input.frameStrokes) : previous?.frameStrokes ?? null;
-    const frameFile = hasFrame ? saveAnnotationFrame(projectId, id, input.frameDataUrl, rootDir) : previous?.frameFile ?? null;
+    const thread = threadFields({ ...input, targetId, targetType, bundleId }, rows);
+    // A reused client ID must not overwrite the media still held for Undo.
+    let frameFile = previous?.frameFile ?? null;
+    if (hasFrame) {
+      const reserved = !frameFile && ["png", "jpg"].some(ext => resolveAnnotationFrameFile(projectId, id + "." + ext, rootDir));
+      const stem = frameFile ? path.parse(frameFile).name : reserved ? newId("frame") : id;
+      frameFile = saveAnnotationFrame(projectId, stem, input.frameDataUrl, rootDir);
+    }
     if (existingIdx >= 0) {
       const updated = {
         ...previous,
@@ -200,9 +258,7 @@ export function addAnnotation(projectId, input, rootDir = PROJECTS_DIR) {
     const entry = {
       id,
       projectId,
-      targetType: String(input.targetType || "reel"), // reel | bundle_item | text_doc
-      targetId: String(input.targetId || ""),
-      bundleId: input.bundleId ? String(input.bundleId) : null,
+      targetType, targetId, bundleId,
       text,
       source: input.source === "voice" ? "voice" : "text",
       timeSec: typeof input.timeSec === "number" && Number.isFinite(input.timeSec) ? Number(input.timeSec.toFixed(2)) : null,
@@ -217,6 +273,7 @@ export function addAnnotation(projectId, input, rootDir = PROJECTS_DIR) {
       quote,
       frameFile,
       frameStrokes,
+      ...thread,
       audioFile: input.audioFile ? path.basename(String(input.audioFile)) : null,
       audioMime: input.audioMime ? String(input.audioMime) : null,
       durationMs: typeof input.durationMs === "number" && Number.isFinite(input.durationMs) ? Math.round(input.durationMs) : null,
@@ -248,6 +305,8 @@ export function resolveAnnotation(projectId, annotationId, patch = {}, rootDir =
     }
     if (typeof patch.timeSec === "number" && Number.isFinite(patch.timeSec)) {
       row.timeSec = Number(patch.timeSec.toFixed(2));
+    } else if (patch.timeSec === null) {
+      row.timeSec = null; // back to a general note
     }
     const edited = row.text !== rows[idx].text;
     const nextStatus = patch.status ?? (edited ? "open" : hasContentEdit ? undefined : "resolved");
@@ -262,26 +321,89 @@ export function resolveAnnotation(projectId, annotationId, patch = {}, rootDir =
       row.promotedToTaste = true;
     }
     rows[idx] = row;
+    if (nextStatus && !row.parentId) {
+      // Replies follow their thread: resolving or reopening the note carries them along.
+      rows.forEach((reply, i) => {
+        if (reply.parentId === row.id && reply.status !== nextStatus) {
+          rows[i] = { ...reply, status: nextStatus, resolvedAt: row.resolvedAt, updatedAt: row.updatedAt };
+        }
+      });
+    }
     writeJsonLinesAtomic(filePath, rows);
     return row;
   });
 }
 
-export function deleteAnnotation(projectId, annotationId, rootDir = PROJECTS_DIR) {
+function undoStore(projectId, rootDir, live) {
+  const file = path.join(projectDir(projectId, rootDir), ".annotations-undo.json");
+  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error("Invalid annotation undo file");
+  let entries = [];
+  if (stat) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (Array.isArray(parsed)) entries = parsed.filter(e => e && typeof e === "object" && Array.isArray(e.rows));
+    } catch {}
+  }
+  const cutoff = Date.now() - 3600000;
+  const keep = entries.filter(entry => Date.parse(entry.deletedAt) > cutoff).slice(-30);
+  const save = () => {
+    writeJsonAtomic(file, keep, { mode: 0o600 });
+    const retained = [...live, ...keep.flatMap(entry => entry.rows)];
+    for (const entry of entries) {
+      if (keep.includes(entry)) continue;
+      for (const row of entry.rows) {
+        for (const [field, resolve] of [["frameFile", resolveAnnotationFrameFile], ["audioFile", resolveAnnotationAudioFile]]) {
+          if (!row[field] || retained.some(other => other[field] === row[field])) continue;
+          const media = resolve(projectId, row[field], rootDir);
+          if (media) fs.rmSync(media, { force: true });
+        }
+      }
+    }
+  };
+  if (keep.length !== entries.length) save();
+  return { keep, save };
+}
+
+export function deleteAnnotation(projectId, annotationId, rootDir = PROJECTS_DIR, { strokeOnly = false } = {}) {
   return withAnnotationsLock(projectId, rootDir, () => {
     const filePath = annotationsPath(projectId, rootDir);
     const rows = readJsonLines(filePath);
-    const target = rows.find((r) => r.id === annotationId);
-    if (!target) throw new Error(`Annotation not found: ${annotationId}`);
-    const next = rows.filter((r) => r.id !== annotationId);
-    writeJsonLinesAtomic(filePath, next);
-    if (target.frameFile) removeFrame(projectId, target.frameFile, rootDir);
-    if (target.audioFile) {
-      const audioPath = resolveAnnotationAudioFile(projectId, target.audioFile, rootDir);
-      if (audioPath) {
-        try { fs.unlinkSync(audioPath); } catch {}
-      }
+    const target = rows.find(r => r.id === annotationId);
+    if (!target) throw Object.assign(new Error("Annotation not found"), { statusCode: 404 });
+    const removed = rows.filter(r => r.id === annotationId || r.parentId === annotationId);
+    // A reply can arrive after the browser checked its snapshot.
+    if (strokeOnly && (removed.length > 1 || target.text !== frameLabel(target.timeSec))) {
+      throw Object.assign(new Error("Drawing has comments"), { statusCode: 409, code: "HAS_COMMENTS" });
     }
+    const store = undoStore(projectId, rootDir, rows);
+    store.keep.push({ id: annotationId, deletedAt: new Date().toISOString(), rows: removed });
+    if (store.keep.length > 30) store.keep.shift();
+    store.save();
+    writeJsonLinesAtomic(filePath, rows.filter(r => !removed.includes(r)));
     return { deleted: annotationId };
+  });
+}
+
+export function restoreDeletedAnnotation(projectId, annotationId, rootDir = PROJECTS_DIR) {
+  return withAnnotationsLock(projectId, rootDir, () => {
+    const filePath = annotationsPath(projectId, rootDir);
+    const live = readJsonLines(filePath);
+    const store = undoStore(projectId, rootDir, live);
+    const index = store.keep.findLastIndex(entry => entry.id === annotationId);
+    if (index < 0) throw Object.assign(new Error("Deleted annotation not found"), { statusCode: 404 });
+    const { rows } = store.keep[index];
+    const ids = new Set(live.map(row => row.id));
+    const reply = rows.length === 1 && rows[0].parentId ? rows[0] : null;
+    const orphan = reply && !live.some(row => row.id === reply.parentId && !row.parentId &&
+      row.targetType === reply.targetType && row.targetId === reply.targetId && row.bundleId === reply.bundleId);
+    if (rows.some(row => ids.has(row.id)) || orphan) {
+      throw Object.assign(new Error("Annotation ID conflict or missing parent"), { statusCode: 409 });
+    }
+    live.push(...rows);
+    writeJsonLinesAtomic(filePath, live);
+    store.keep.splice(index, 1);
+    store.save();
+    return { restored: rows };
   });
 }

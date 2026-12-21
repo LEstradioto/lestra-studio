@@ -10,11 +10,11 @@ import { listBundles } from "./bundles.mjs";
 import { readBatchHistory } from "./bundles-reader.mjs";
 
 export function batchDecisions(bundle) {
-  return readBatchHistory(bundle.dir).map(entry => ({ ...entry, bundleId: bundle.id }));
+  return (bundle.batchDecisions ?? readBatchHistory(bundle.dir)).map(entry => ({ ...entry, bundleId: bundle.id }));
 }
 
 // Store a high-water mark so deleting or archiving the newest note cannot rewind a watcher.
-export function feedbackRevision(projectId, rootDir = PROJECTS_DIR, queue, allRecordings) {
+export function feedbackRevision(projectId, rootDir = PROJECTS_DIR, queue, allRecordings, { readOnly = false } = {}) {
   const annotations = queue?.annotations ?? listAnnotations(projectId, {}, rootDir);
   const reels = queue?.reels ?? listReels(projectId, rootDir);
   const texts = queue?.texts ?? listTexts(projectId, rootDir);
@@ -37,6 +37,7 @@ export function feedbackRevision(projectId, rootDir = PROJECTS_DIR, queue, allRe
   const saved = readJsonSafe(file, null);
   if (saved?.digest === digest) return saved.revision;
   if (!saved && !events.length) return 0;
+  if (readOnly) return Math.max(latest, (saved?.revision || 0) + 1);
   return withProjectFileLock(file + ".lock", () => {
     const current = readJsonSafe(file, null);
     if (current?.digest === digest) return current.revision;

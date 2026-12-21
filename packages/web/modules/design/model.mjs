@@ -1,6 +1,6 @@
 import { filterByBucket, isInvalidCapture } from "../../core/buckets.mjs";
 import { itemScopeKey, arenaHideElimByKey, isBlindVlmHidden, itemArenaState, variantDisplayLabel } from "./arena-state.mjs";
-import { formatDecimal, t as tr } from "../../core/i18n.mjs";
+import { formatDecimal, getLang, t as tr } from "../../core/i18n.mjs";
 // Design review model: bundles, the filtered queue, the current item, its images and eval signal.
 /* ───────── Design Carrossel (<eyeball-inspector> 120fps) ───────── */
 import { apiUrl, currentProject, ui } from "../../core/context.mjs";
@@ -86,9 +86,20 @@ export function itemEvalData(item, proj = currentProject(), bundle = null) {
   };
 }
 
+const evalSignalCache = new WeakMap();
+
+export function invalidateEvalSignalCache(item) {
+  if (item && typeof item === "object") evalSignalCache.delete(item);
+}
+
 export function buildEvalSignal(item, proj = currentProject(), bundle = null) {
   if (!item) return { severity: "ok", alertsCount: 0, evaluating: false, parts: [], findings: [], fullText: "" };
   const activeBundle = bundle || currentDesignBundle(proj);
+  const viewedId = activeViewedVariant(item, proj, activeBundle) || "";
+  const hideVlmForBlind = isBlindVlmHidden(activeBundle, item, proj);
+  const cacheKey = `${activeBundle?.id || ""}|${activeBundle?.kind || ""}|${getLang()}|${viewedId}|${hideVlmForBlind ? 1 : 0}`;
+  let byKey = evalSignalCache.get(item);
+  if (byKey?.has(cacheKey)) return byKey.get(cacheKey);
   const isRegression = activeBundle?.kind === "regression";
   const { evalMeta, bands } = itemEvalData(item, proj, activeBundle);
   const findings = [];
@@ -212,7 +223,6 @@ export function buildEvalSignal(item, proj = currentProject(), bundle = null) {
     monoSegments.push(tr("aligned", { value: d > 0 ? `+${d}px` : `−${Math.abs(d)}px` }));
   }
 
-  const hideVlmForBlind = isBlindVlmHidden(activeBundle, item, proj);
   if (rubricList.length && !hideVlmForBlind) {
     const passed = rubricList.filter((r) => r.pass).length;
     monoSegments.push(`${passed}/${rubricList.length}`);
@@ -317,7 +327,13 @@ export function buildEvalSignal(item, proj = currentProject(), bundle = null) {
   const shortVlm = vlmNote ? tr("aiSummary", { first: vlmNote.slice(0, 44), second: vlmNote.length > 44 ? "…" : "" }) : "";
   const fullText = [lead, evaluating ? tr("evaluating") : monoText, shortVlm].filter(Boolean).join(" · ");
 
-  return { severity, alertsCount, evaluating, lead, monoText, shortVlm, findings, fullText };
+  const result = { severity, alertsCount, evaluating, lead, monoText, shortVlm, findings, fullText };
+  if (!byKey) {
+    byKey = new Map();
+    evalSignalCache.set(item, byKey);
+  }
+  byKey.set(cacheKey, result);
+  return result;
 }
 
 export function itemHasAlerts(item, proj = currentProject(), bundle = null) {

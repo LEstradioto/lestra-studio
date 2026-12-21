@@ -392,14 +392,24 @@ export const withLayout = Base => class InspectorLayout extends Base {
     };
   }
 
-  _activeBands() {
+  _rawActiveBands() {
     const item = this._item;
     if (!item) return null;
     // Band manifests are computed against "before"; never apply them when comparing two variants against each other
     if (this._state.anchorId && this._state.anchorId !== "before") return null;
     const candId = this._state.candidateId || item.selectedVariant;
     const variant = item.variants?.find((v) => v.id === candId);
-    return this._normalizeBandManifest(variant?.bands || item.bands || null);
+    return variant?.bands || item.bands || null;
+  }
+
+  _hasBandsCapability() {
+    const raw = this._rawActiveBands();
+    if (!raw || typeof raw !== "object") return false;
+    return (Array.isArray(raw.bands) && raw.bands.length > 0) || Boolean(raw.deferred && Number(raw.bandCount) > 0);
+  }
+
+  _activeBands() {
+    return this._normalizeBandManifest(this._rawActiveBands());
   }
 
   _syncBandFrameSize() {

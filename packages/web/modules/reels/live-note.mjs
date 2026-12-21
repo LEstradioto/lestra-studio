@@ -8,6 +8,7 @@ import {
 import { pushAnnotationUndo } from "../../ui/annotations.mjs";
 import { notifyRecContextChange } from "../../ui/recorder/telemetry.mjs";
 import { startVoiceDictation } from "../../ui/voice.mjs";
+import { fmtTimecode, noteVersion, reelFps, reelReview } from "./review-state.mjs";
 
 export function flushActiveVaTextNoteAutoSave(opts = {}) {
   if (typeof runtime.activeVaTextNoteFlusher === "function") {
@@ -107,13 +108,81 @@ export function setReelSaveState(kind, label) {
   el.textContent = label || "";
 }
 
+function activeReel() {
+  return (currentProject()?.reels || []).find((r) => r.id === ui.reelId) || null;
+}
+
+/** Version and frame-rate tags for a new note, sent only when the reel declares them. */
+export function reelNoteTags(reel = activeReel()) {
+  const version = noteVersion(reel);
+  return {
+    ...(version ? { reelVersion: version } : {}),
+    ...(reel?.fps ? { timecodeFps: reelFps(reel) } : {}),
+  };
+}
+
+/** True while the composer writes a general note: bound to one with no time, or set to General before typing. */
+export function isReelNoteGeneral() {
+  const bound = Boolean(reelLiveNote.annId && reelLiveNote.reelId === ui.reelId);
+  return bound ? reelLiveNote.timeSec === null && !ui.reelDrawing : reelReview.general && !ui.reelDrawing;
+}
+
+/** Keep every time readout in step with the playhead: composer pill, rail pin and the player quick bar. */
 export function syncReelLiveTimeChip() {
   const v = document.getElementById("reelPlayer");
-  const t = reelLiveNote.timeSec !== null ? reelLiveNote.timeSec : (v ? Number(v.currentTime || 0) : 0);
+  const now = v ? Number(v.currentTime || 0) : 0;
+  const pinned = reelLiveNote.timeSec !== null && !ui.reelDrawing;
+  const t = pinned ? reelLiveNote.timeSec : now;
+  const fps = reelFps(activeReel());
+  const general = isReelNoteGeneral();
   const chip = document.getElementById("reelLiveTime");
-  if (chip) chip.textContent = `@${fmtSec(t)}`;
+  if (chip) chip.textContent = general ? tr("addTime") : `@${fmtTimecode(t, fps)}`;
+  const timeBtn = document.getElementById("btnReelNoteTime");
+  if (timeBtn) {
+    timeBtn.classList.toggle("on", !general);
+    timeBtn.setAttribute("aria-pressed", String(!general));
+    timeBtn.title = general ? tr("addTimeHint") : tr("retimeHint");
+    document.getElementById("btnReelNoteGeneral")?.classList.toggle("on", general);
+    document.getElementById("btnReelNoteGeneral")?.setAttribute("aria-pressed", String(general));
+  }
   const dockPin = document.getElementById("reelDockPinTime");
   if (dockPin) dockPin.textContent = `@${fmtSec(t)}`;
+  const quick = document.getElementById("reelQuickTc");
+  if (quick) quick.textContent = fmtTimecode(now, fps);
+  const commentAt = document.getElementById("reelCommentAtTime");
+  if (commentAt) commentAt.textContent = fmtSec(now);
+}
+
+/** Wait for a note's queued autosaves, so a follow-up write lands after them. */
+export function settleReelNoteSaves(annId) {
+  clearTimeout(reelLiveNote.timer);
+  reelLiveNote.timer = null;
+  return (saveChainsByAnnId.get(annId) || Promise.resolve()).catch(() => {});
+}
+
+/** Switch the composer between a general note and one pinned to the playhead ("refresh" re-pins it to now). */
+export async function setReelNoteTime(kind) {
+  const proj = currentProject();
+  if (!proj || !ui.reelId) return;
+  const v = document.getElementById("reelPlayer");
+  const now = v ? Math.round(Number(v.currentTime || 0) * 100) / 100 : null;
+  const nextTime = kind === "general" ? null : now;
+  reelReview.general = kind === "general" || now === null;
+  if (kind !== "general" && v && !v.paused) v.pause();
+  const annId = reelLiveNote.annId;
+  if (annId && reelLiveNote.reelId === ui.reelId) {
+    reelLiveNote.timeSec = nextTime;
+    if (reelLiveNote.created || createdAnnIds.has(annId)) {
+      await settleReelNoteSaves(annId);
+      try {
+        const res = await send(projPath(proj, `/annotations/${encodeURIComponent(annId)}`), "PATCH", { timeSec: nextTime });
+        if (res?.state) applyState(res.state);
+      } catch (err) {
+        toast(err.message || tr("couldNotSave"));
+      }
+    }
+  }
+  syncReelLiveTimeChip();
 }
 
 export function ensureReelLiveNoteBound(proj, { pauseVideo = true, forcedTimeSec = undefined, existingAnn = null } = {}) {
@@ -137,7 +206,9 @@ export function ensureReelLiveNoteBound(proj, { pauseVideo = true, forcedTimeSec
     reelLiveNote.projectId = proj.id;
     reelLiveNote.reelId = ui.reelId;
     reelLiveNote.annId = makeClientAnnId();
-    reelLiveNote.timeSec = forcedTimeSec !== undefined ? forcedTimeSec : (v ? Number(v.currentTime || 0) : null);
+    if (forcedTimeSec !== undefined && forcedTimeSec !== null) reelReview.general = false;
+    reelLiveNote.timeSec = forcedTimeSec !== undefined ? forcedTimeSec
+      : (reelReview.general && !ui.reelDrawing ? null : (v ? Number(v.currentTime || 0) : null));
     reelLiveNote.created = false;
     reelLiveNote.lastSavedText = "";
     reelLiveNote.dirty = false;
@@ -243,7 +314,7 @@ export async function persistReelLiveNote(proj, rawText, { keepalive = false, so
     const endpoint = isCreate ? projPath(proj, "/annotations") : projPath(proj, `/annotations/${encodeURIComponent(annId)}`);
     const method = isCreate ? "POST" : "PATCH";
     const body = isCreate
-      ? { id: annId, targetType: "reel", targetId: reelId, text, source: noteSource, timeSec }
+      ? { id: annId, targetType: "reel", targetId: reelId, text, source: noteSource, timeSec, ...reelNoteTags() }
       : { text };
     try {
       fetch(apiUrl(endpoint), {
@@ -281,7 +352,7 @@ export async function persistReelLiveNote(proj, rawText, { keepalive = false, so
       : projPath(proj, `/annotations/${encodeURIComponent(annId)}`);
     const method = isCreate ? "POST" : "PATCH";
     const body = isCreate
-      ? { id: annId, targetType: "reel", targetId: reelId, text, source: noteSource, timeSec }
+      ? { id: annId, targetType: "reel", targetId: reelId, text, source: noteSource, timeSec, ...reelNoteTags() }
       : { text };
     try {
       const res = await send(endpoint, method, body);
@@ -334,7 +405,7 @@ export async function persistReelLiveNote(proj, rawText, { keepalive = false, so
             }
             const card = document.querySelector(`[data-ann-card="${CSS.escape(annId)}"]`);
             if (card) {
-              const bodyDiv = card.querySelector(":scope > div:not(.note-head):not(.quote-chip)");
+              const bodyDiv = card.querySelector(":scope > .note-body") || card.querySelector(":scope > div:not(.note-head):not(.quote-chip)");
               if (bodyDiv) bodyDiv.textContent = text;
             }
           }
@@ -491,9 +562,6 @@ export function openReelLiveNoteTimePin() {
     pendingNoteFocusRaf = 0;
     const ta = document.getElementById("reelNoteInput");
     if (!ta || !ui.reelPanelOpen || ui.reelTab !== "notes") return;
-    if (capturedTime !== null) {
-      ta.placeholder = tr("pausedAtTypeANoteEscReturns", { value: fmtSec(capturedTime) });
-    }
     void ta.offsetWidth;
     ta.focus({ preventScroll: true });
     try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch {}
@@ -544,6 +612,7 @@ export function startReelVoiceDictation({ onRecordingStarted = null, shouldStart
         text: clean,
         source: "voice",
         timeSec: capturedTime,
+        ...reelNoteTags((targetProj.reels || []).find((r) => r.id === startReelId) || null),
       });
       if (res?.state) applyState(res.state, { force: true });
       toast(capturedTime !== null ? tr("voiceNoteSavedAt", { value: fmtSec(capturedTime) }) : tr("voiceNoteSaved"));

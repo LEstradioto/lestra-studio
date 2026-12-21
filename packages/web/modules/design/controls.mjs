@@ -10,14 +10,9 @@ export function getInspector() {
 export function setInteractiveFullscreen(open, { skipRender = false } = {}) {
   const next = Boolean(open);
   ui.interactiveFullscreen = next;
-  if (next) {
-    // Try native OS fullscreen on Mac/desktop; iPad Safari falls back cleanly to fixed edge-to-edge CSS
-    if (!document.fullscreenElement && document.documentElement?.requestFullscreen) {
-      document.documentElement.requestFullscreen().catch(() => {});
-    }
-  } else if (document.fullscreenElement) {
-    document.exitFullscreen?.().catch(() => {});
-  }
+  // Keep interactive HTML fullscreen as an edge-to-edge viewport overlay (.interactive-stage.fs)
+  // rather than OS-level requestFullscreen(), so internal iframe interactions (lightboxes, inputs,
+  // Esc to close an internal modal, iPad Safari touch gestures) never kick the reviewer out.
   if (!skipRender) renderAll();
 }
 

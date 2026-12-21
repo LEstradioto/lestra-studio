@@ -22,6 +22,9 @@ import {
 import { selectBundle, toggleFullscreen } from "../modules/design/navigation.mjs";
 import { resetItemState } from "../modules/design/stage.mjs";
 import { openReelFrameAnnotator } from "../modules/reels/frame-annotator.mjs";
+import { toggleReelDraw } from "../modules/reels/inline-draw.mjs";
+import { openReelScript, regenerateReelDraft, toggleReelCompare } from "../modules/reels/review-bind.mjs";
+import { canCompareReel, reelReview } from "../modules/reels/review-state.mjs";
 import {
   finalizeReelLiveNote, flushActiveVaTextNoteAutoSave, openReelLiveNoteTimePin,
 } from "../modules/reels/live-note.mjs";
@@ -30,12 +33,15 @@ import {
 } from "../modules/reels/playback.mjs";
 import { decideText } from "../modules/texts/view.mjs";
 import { activeWorkCountsForProject, isStripOpenOrPinned, toggleModeStrip } from "../ui/filmstrip.mjs";
+import { openFeedbackReady } from "../ui/feedback-ready.mjs";
 import { openHistoryModal } from "../ui/history.mjs";
 import { ic } from "../ui/icons.mjs";
 import { startRecording, stopRecording } from "../ui/recorder.mjs";
 import { markRecMoment, toggleRecDrawTool, toggleRecMute } from "../ui/recorder/hud.mjs";
 import { canUseDisplayMedia } from "../ui/tool-rail.mjs";
-import { switchMode, switchProject } from "./navigation.mjs";
+import { canvasShowing, lensAvailable } from "../modules/canvas/lens.mjs";
+import { fitCanvas, resetCanvasLayout } from "../modules/canvas/view.mjs";
+import { switchLens, switchMode, switchProject } from "./navigation.mjs";
 import { setSysPop, switchLanguage } from "./system-popover.mjs";
 
 let cmdReturnFocus = null;
@@ -48,7 +54,9 @@ export let cmdTab = "commands"; // "commands" | "jump"
 
 function buildCommandItems(tab = cmdTab) {
   const proj = currentProject();
-  const isDesignItemVisible = Boolean(proj && ui.mode === "design");
+  // On the Canvas, Stage item commands (decide, lenses, queue) do not apply to anything on screen.
+  const onCanvas = canvasShowing();
+  const isDesignItemVisible = Boolean(proj && ui.mode === "design" && !onCanvas);
   const m = isDesignItemVisible ? designModel(proj) : null;
   const cmds = [];
 
@@ -90,6 +98,7 @@ function buildCommandItems(tab = cmdTab) {
           keys: isCur ? tr("current", { bDecided, bTotal }) : `${bDecided}/${bTotal}`,
           searchText: `revisão revisao pacote bundle ${b.id} ${b.title} ${d.displayTitle} ${d.prTag}`,
           run: () => {
+            ui.view = "stage"; // "Go to" names one item, and one item is what Stage shows.
             if (ui.mode !== "design") switchMode("design");
             selectBundle(b.id);
           },
@@ -113,6 +122,7 @@ function buildCommandItems(tab = cmdTab) {
             keys: `#${idx + 1}`,
             searchText: `design item ${it.id} ${it.title} ${it.surface || ""} ${it.rationale || ""} ${bkt}`,
             run: () => {
+              ui.view = "stage";
               ui.mode = "design";
               safeSet("ls_mode", "design");
               ui.bundleId = designBundle.id;
@@ -144,6 +154,7 @@ function buildCommandItems(tab = cmdTab) {
             keys: STATUS_LABEL[r.status] || r.status,
             searchText: `video vídeo videos vídeos reel ${r.id} ${r.title} ${r.hook || ""} ${r.status} ${bkt}`,
             run: () => {
+              ui.view = "stage";
               ui.mode = "reels";
               safeSet("ls_mode", "reels");
               if (bkt === "out" && ui.bucketFilter.reels === "active") ui.bucketFilter.reels = "out";
@@ -168,6 +179,7 @@ function buildCommandItems(tab = cmdTab) {
             keys: t.kindLabel,
             searchText: `texto copy roteiro ${t.title} ${t.subtitle || ""} ${t.kindLabel} ${bkt}`,
             run: () => {
+              ui.view = "stage";
               ui.mode = "texts";
               safeSet("ls_mode", "texts");
               if (bkt === "out" && ui.bucketFilter.texts === "active") ui.bucketFilter.texts = "out";
@@ -215,7 +227,19 @@ function buildCommandItems(tab = cmdTab) {
       run: () => { exitUpdatesQueue(); renderAll(); },
     });
   }
+  if (proj && lensAvailable() && ui.mode !== "hq") {
+    cmds.push(ui.view === "canvas"
+      ? { id: "lens-view-stage", group: tr("topCommands"), label: tr("switchToStage"), searchText: "stage palco carousel carrossel canvas lens lente view", run: () => switchLens("stage") }
+      : { id: "lens-view-canvas", group: tr("topCommands"), label: tr("switchToCanvas"), searchText: "canvas spatial espacial board quadro lens lente view", run: () => switchLens("canvas") });
+  }
+  if (onCanvas) {
+    cmds.push(
+      { id: "canvas-fit", group: tr("canvasLensCanvas"), label: tr("canvasFitAll"), keys: "1", searchText: "fit zoom enquadrar tudo canvas", run: () => fitCanvas() },
+      { id: "canvas-reset", group: tr("canvasLensCanvas"), label: tr("canvasResetLayout"), searchText: "reset layout reorganizar arrumar canvas", run: () => resetCanvasLayout() }
+    );
+  }
   cmds.push(
+    { id: "feedback-ready", group: tr("topCommands"), label: tr("feedbackReady"), searchText: "feedback ready pronto enviar", run: openFeedbackReady },
     { id: "vp-full", group: tr("topCommands"), label: document.fullscreenElement ? tr("exitFullScreen") : tr("fullScreen"), keys: "F", searchText: "fullscreen tela cheia expandir", run: () => toggleFullscreen() },
     { id: "act-cheat", group: tr("topCommands"), label: tr("keyboardShortcuts"), keys: "?", searchText: "ajuda teclado shortcuts cheatsheet", run: () => openCheatsheet() },
     {
@@ -288,7 +312,7 @@ function buildCommandItems(tab = cmdTab) {
       { id: "rec-draw", group: tr("recording"), label: ui.rec.tool === "interact" ? tr("enablePenTelestrator") : tr("resumeInteraction"), keys: "T", searchText: "desenhar caneta seta retangulo telestrator", run: () => toggleRecDrawTool() },
       { id: "rec-mute", group: tr("recording"), label: ui.rec.muted ? tr("unmuteRecordingMicrophone") : tr("muteRecordingMicrophone"), keys: "Mic", searchText: "mutar microfone audio gravacao", run: () => toggleRecMute() }
     );
-  } else if (["design", "reels", "texts", "hq", "guide"].includes(ui.mode)) {
+  } else if (["design", "reels", "texts", "hq", "guide"].includes(ui.mode) && !onCanvas) {
     cmds.push({
       id: "rec-start-stage",
       group: tr("recording"),
@@ -309,7 +333,7 @@ function buildCommandItems(tab = cmdTab) {
       });
     }
   }
-  if (["design", "reels", "texts"].includes(ui.mode)) {
+  if (["design", "reels", "texts"].includes(ui.mode) && !onCanvas) {
     cmds.push({
       id: "act-strip",
       group: tr("queue"),
@@ -340,7 +364,7 @@ function buildCommandItems(tab = cmdTab) {
       { id: "act-eval", group: "Design", label: tr("expandCollapseEvaluationSignal"), keys: "E", run: () => setEvalExpanded(!ui.evalExpanded) }
     );
   }
-  if (proj && ui.mode === "reels" && (proj.reels?.length || 0) > 0) {
+  if (proj && ui.mode === "reels" && !onCanvas && (proj.reels?.length || 0) > 0) {
     cmds.push(
       { id: "reel-play", group: tr("video"), label: tr("playPauseVideo"), keys: tr("space"), searchText: "video vídeo reel play pause", run: () => toggleReelPlay() },
       { id: "reel-voice", group: tr("video"), label: ui.recording ? tr("stopVoiceRecordingAndSave") : tr("pauseAndRecordATimestampedVoiceNote"), keys: "G · ⌥G · ⌘⇧M", searchText: "voz gravar microfone audio ditar transcrever stt video vídeo reel", run: () => startReelVoiceDictationWithAdjust() },
@@ -348,12 +372,22 @@ function buildCommandItems(tab = cmdTab) {
       { id: "reel-final", group: tr("video"), label: tr("releaseFinalHdAfterApproval"), keys: "Shift+A", searchText: "video vídeo reel final hd", run: () => decideReel("ready_for_final") },
       { id: "reel-adjust", group: tr("video"), label: tr("pauseRequestChangesAndOpenLiveNote"), keys: "C", searchText: "video vídeo reel ajustar nota", run: () => openReelLiveNoteForAdjust() },
       { id: "reel-pin", group: tr("video"), label: tr("addATimestampedNoteWithoutChangingStatus"), keys: "Enter · Shift+C", searchText: "video vídeo reel tempo pino enter", run: () => openReelLiveNoteTimePin() },
+      { id: "reel-draw", group: tr("video"), label: tr("drawHint"), searchText: "desenhar draw seta caneta retangulo linha arrow pen video vídeo reel", run: () => toggleReelDraw(true) },
       { id: "reel-annotate-frame", group: tr("video"), label: tr("annotateThePausedVideoFrame"), keys: "Frame", searchText: "anotar frame desenhar seta caneta retangulo imagem video vídeo reel", run: () => openReelFrameAnnotator() },
       { id: "reel-discard", group: tr("video"), label: tr("discardVideoZToUndo"), keys: "R", searchText: "video vídeo reel descartar", run: () => decideReel("discarded") },
-      { id: "reel-undo", group: tr("video"), label: tr("undoLastActionNote"), keys: "⌘Z", searchText: "video vídeo reel desfazer", run: () => undoLast("reels") }
+      { id: "reel-undo", group: tr("video"), label: tr("undoLastActionNote"), keys: "⌘Z", searchText: "video vídeo reel desfazer", run: () => undoLast("reels") },
+      { id: "reel-rerender", group: tr("video"), label: tr("regenerateDraft"), searchText: "video vídeo reel render rascunho regenerar draft", run: () => regenerateReelDraft().catch((e) => toast(e.message)) }
     );
+    // Shown only for the reel that has them: an earlier cut to compare against, a script behind the transcript.
+    const reel = proj.reels.find((r) => r.id === ui.reelId);
+    if (canCompareReel(reel)) {
+      cmds.push({ id: "reel-compare", group: tr("video"), label: tr(reelReview.compareOn ? "hideComparison" : "compareWithPrevious"), searchText: "comparar compare antes depois before after split flip diff diferença video vídeo reel", run: () => toggleReelCompare() });
+    }
+    if (reel?.script) {
+      cmds.push({ id: "reel-script", group: tr("video"), label: tr("openScript"), searchText: "roteiro script video vídeo reel", run: () => openReelScript() });
+    }
   }
-  if (proj && ui.mode === "texts") {
+  if (proj && ui.mode === "texts" && !onCanvas) {
     cmds.push(
       { id: "text-approve", group: tr("textLabel"), label: tr("approveText"), keys: "A", searchText: "texto aprovar ok", run: () => decideText("approved") },
       { id: "text-adjust", group: tr("textLabel"), label: tr("requestChangesToText"), keys: "C", searchText: "texto ajustar nota", run: () => decideText("needs_changes", { openDrawer: true }) },
