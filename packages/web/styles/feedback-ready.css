@@ -41,6 +41,7 @@
 .fr-route li + li { margin-top: 6px; }
 .fr-retry, .fr-saved { font-size: 12px; font-weight: 550; gap: 4px; color: var(--green); }
 .fr-retry { color: var(--red); }
+.fr-error { color: var(--red); font-size: 11.5px; margin-top: 6px; overflow-wrap: anywhere; }
 .fr-empty { padding: 24px; text-align: center; }
 #feedbackReadyModal footer:empty, .fr-status:empty { display: none; }
 #frNote { width: 100%; margin-bottom: 14px; }

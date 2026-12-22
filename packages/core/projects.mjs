@@ -340,22 +340,72 @@ export function readProjectGuideDocs(projectId, rootDir = PROJECTS_DIR, { maxByt
 export function updateProjectStyleGuides(projectId, guides, rootDir = PROJECTS_DIR) {
   const dir = projectDir(projectId, rootDir);
   const manifestPath = path.join(dir, "project.json");
-  const raw = readJsonSafe(manifestPath, null);
-  if (!raw) throw new Error(`Project not found: ${projectId}`);
-  const seen = new Set();
-  const normalized = [];
-  for (const item of Array.isArray(guides) ? guides : []) {
-    const p = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
-    if (!p || seen.has(p)) continue;
-    if (!resolveConfinedFile(raw.repoPath || dir, p, { allowMissing: true })) {
-      throw Object.assign(new Error("Invalid style guide path"), { statusCode: 400 });
+  return withProjectFileLock(manifestPath + ".lock", () => {
+    const raw = readJsonSafe(manifestPath, null);
+    if (!raw) throw new Error(`Project not found: ${projectId}`);
+    const seen = new Set();
+    const normalized = [];
+    for (const item of Array.isArray(guides) ? guides : []) {
+      const p = typeof item === "string" ? item.trim() : String(item?.path || "").trim();
+      if (!p || seen.has(p)) continue;
+      if (!resolveConfinedFile(raw.repoPath || dir, p, { allowMissing: true })) {
+        throw Object.assign(new Error("Invalid style guide path"), { statusCode: 400 });
+      }
+      seen.add(p);
+      normalized.push(p);
     }
-    seen.add(p);
-    normalized.push(p);
+    const next = { ...raw, styleGuides: normalized };
+    writeJsonAtomic(manifestPath, next);
+    return loadProject(projectId, rootDir);
+  });
+}
+
+const SAFE_THREAD_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9:._-]{0,255}$/;
+
+function normalizeThreadId(value) {
+  if (typeof value !== "string") throw Object.assign(new Error("Invalid t3ThreadId"), { statusCode: 400 });
+  const clean = value.trim();
+  if (!clean) return "";
+  if (!SAFE_THREAD_ID_RE.test(clean)) {
+    throw Object.assign(new Error("Invalid t3ThreadId (use alphanumeric, ':', '.', '_' or '-', without leading '-')"), { statusCode: 400 });
   }
-  const next = { ...raw, styleGuides: normalized };
-  writeJsonAtomic(manifestPath, next);
-  return loadProject(projectId, rootDir);
+  return clean;
+}
+
+function normalizeThreadUrl(value) {
+  if (typeof value !== "string") throw Object.assign(new Error("Invalid t3ThreadUrl"), { statusCode: 400 });
+  const clean = value.trim();
+  if (!clean) return "";
+  let parsed;
+  try { parsed = new URL(clean); } catch { parsed = null; }
+  if (!parsed || !["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+    throw Object.assign(new Error("Invalid t3ThreadUrl"), { statusCode: 400 });
+  }
+  return parsed.href;
+}
+
+export function updateProjectThread(projectId, { t3ThreadId, t3ThreadUrl } = {}, rootDir = PROJECTS_DIR) {
+  const dir = projectDir(projectId, rootDir);
+  const manifestPath = path.join(dir, "project.json");
+  return withProjectFileLock(manifestPath + ".lock", () => {
+    const raw = readJsonSafe(manifestPath, null);
+    if (!raw) throw Object.assign(new Error(`Project not found: ${projectId}`), { statusCode: 404 });
+    const next = { ...raw };
+    const previousId = typeof raw.t3ThreadId === "string" ? raw.t3ThreadId.trim() : "";
+    if (t3ThreadId !== undefined) {
+      const cleanId = normalizeThreadId(t3ThreadId);
+      if (cleanId) next.t3ThreadId = cleanId;
+      else delete next.t3ThreadId;
+      if (t3ThreadUrl === undefined && cleanId !== previousId) delete next.t3ThreadUrl;
+    }
+    if (t3ThreadUrl !== undefined) {
+      const cleanUrl = normalizeThreadUrl(t3ThreadUrl);
+      if (cleanUrl) next.t3ThreadUrl = cleanUrl;
+      else delete next.t3ThreadUrl;
+    }
+    writeJsonAtomic(manifestPath, next);
+    return loadProject(projectId, rootDir);
+  });
 }
 
 export function createProject(input, rootDir = PROJECTS_DIR) {
@@ -366,12 +416,16 @@ export function createProject(input, rootDir = PROJECTS_DIR) {
   }
 
   const template = readJsonSafe(path.join(rootDir, "_template", "project.json"), {});
+  const cleanThreadId = input.t3ThreadId !== undefined && input.t3ThreadId !== null && input.t3ThreadId !== ""
+    ? normalizeThreadId(String(input.t3ThreadId)) : "";
+  const cleanThreadUrl = input.t3ThreadUrl !== undefined && input.t3ThreadUrl !== null && input.t3ThreadUrl !== ""
+    ? normalizeThreadUrl(String(input.t3ThreadUrl)) : "";
   const manifest = {
     ...template,
     id,
     name: String(input.name || id).trim(),
-    ...(input.t3ThreadId && { t3ThreadId: String(input.t3ThreadId).trim() }),
-    ...(input.t3ThreadUrl && { t3ThreadUrl: String(input.t3ThreadUrl).trim() }),
+    ...(cleanThreadId && { t3ThreadId: cleanThreadId }),
+    ...(cleanThreadUrl && { t3ThreadUrl: cleanThreadUrl }),
     ...(input.dataDir ? { dataDir: input.dataDir } : {}),
     ...(Array.isArray(input.docs) ? { docs: input.docs } : {}),
     tagline: String(input.tagline || "").trim(),

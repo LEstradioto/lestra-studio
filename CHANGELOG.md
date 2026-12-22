@@ -3,6 +3,17 @@
 All notable changes to Lestra Studio are documented in this file.
 Every entry is curated for public release and scanned by `npm run check:oss-boundary`.
 
+## [0.4.1] - 2026-12-21
+
+### Added
+- **Local command callback transport (`agentCallbackCommand`):** Global Feedback Ready and Notify Agent can now deliver committed turns directly to a local CLI command (`shell: false`, JSON payload over stdin, `STUDIO_AGENT_CALLBACK_COMMAND` / `STUDIO_AGENT_CALLBACK_TIMEOUT_MS`, default 25 s timeout) with zero extra HTTP daemon required. On timeout, Studio escalates `SIGTERM` to `SIGKILL` across the command's process group with a bounded exit wait and honors a clean exit `0` during the grace window to prevent duplicate deliveries on retry.
+- **Project default thread CLI (`init-project --thread` and `set-thread`):** bind, update, or clear a project's top-level `t3ThreadId` (and optional `http(s)` `t3ThreadUrl`) directly from the CLI, with lock-protected manifest writes and stale-URL cleanup when switching thread IDs.
+- **Actionable delivery error display:** Global Feedback Ready now renders sanitized command or webhook delivery errors directly next to the Retry button inside each project card.
+
+### Fixed
+- **Unified target thread precedence:** Global Feedback Ready, Notify Agent, and Portfolio HQ now resolve recipients identically (`request` > `item` > `bundle`/`reel`/`text` > non-empty `portfolio.json` override > `project.json` `t3ThreadId`), trimming whitespace-only overrides consistently.
+- **Retry consistency and concurrent manifest safety:** retrying a failed Feedback Ready turn now rebuilds `messageText` with the original turn's note, avoids returning a phantom aggregate `batchId` when retrying multiple prior batches together, and serializes concurrent `project.json` updates (`style-guides` and `set-thread`) behind a shared file lock.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

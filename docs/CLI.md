@@ -7,7 +7,8 @@ Run CLI commands from a Studio checkout using `node bin/studio.mjs <command>`, v
 | Command | Effect |
 | --- | --- |
 | `node bin/studio.mjs list` | List registered projects with bundle, reel, and open annotation counts. |
-| `node bin/studio.mjs init-project --id <slug> --name "<name>" --repo <product-root> [--tagline "<text>"] [--color "<hex>"]` | Register a product repository and print its Guide URL. Create `.studio/` in the product root first to store review data inside the repo. |
+| `node bin/studio.mjs init-project --id <slug> --name "<name>" --repo <product-root> [--tagline "<text>"] [--color "<hex>"] [--thread <threadId>] [--thread-url <url>]` | Register a product repository and print its Guide URL. Create `.studio/` in the product root first to store review data inside the repo. Pass `--thread` to bind the project's default agent thread for Global Feedback Ready. |
+| `node bin/studio.mjs set-thread --project <id> (--thread <threadId> \| --clear) [--thread-url <url>] [--json]` | Set, update, or clear a project's default `t3ThreadId` (and optional `http(s)` `t3ThreadUrl`) used by Global Feedback Ready and Notify Agent. |
 | `node bin/studio.mjs style-guides --project <id> [--add <relative-path>] [--remove <relative-path>] [--json]` | List, add, or remove repository-relative Markdown guides shown in the Guide tab. |
 | `node bin/studio.mjs link --project <id> [--mode hq\|design\|reels\|texts\|guide] [--review <bundleId>] [--item <itemId>] [--reel <reelId>] [--text <textId>] [--filter <name>] [--drawer] [--json]` | Generate exact local and public deep-links to any Studio artifact. |
 
@@ -101,7 +102,8 @@ Verdicts are `approve`, `review` or `caution`. The reviewer decides. Batch appro
 | `STUDIO_DATA_DIR` | Override the root `projects/` directory where manifests and project data live. |
 | `STUDIO_LOCAL_CONFIG_PATH` | Override path to `studio.config.local.json`. |
 | `STUDIO_PUBLIC_URL`, `STUDIO_BASE_PATH` | Public base URL and optional path prefix when running behind a reverse proxy or tailnet. |
-| `STUDIO_AGENT_CALLBACK_URL`, `STUDIO_AGENT_CALLBACK_TOKEN` | Server-side webhook destination and bearer token for Notify Agent. |
+| `STUDIO_AGENT_CALLBACK_URL`, `STUDIO_AGENT_CALLBACK_TOKEN` | Server-side HTTP webhook destination and bearer token for Global Feedback Ready and Notify Agent (takes precedence over `agentCallbackCommand`). |
+| `STUDIO_AGENT_CALLBACK_COMMAND`, `STUDIO_AGENT_CALLBACK_TIMEOUT_MS` | Local CLI command (parsed without a shell; receives one JSON event on stdin) for automatic Global Feedback Ready and Notify Agent delivery without a separate HTTP daemon (default timeout: `25000` ms). |
 | `STUDIO_REFRAME_URL`, `STUDIO_REFRAME_COMMAND`, `STUDIO_REFRAME_TIMEOUT_MS` | Local HTTP endpoint or CLI command for 1-click Copy Reframe. |
 | `STUDIO_STT_URL`, `STUDIO_FLUID_VOICE_URL` | Local OpenAI-compatible `/v1/audio/transcriptions` server for voice notes and recording transcripts. |
 | `STUDIO_DEFAULT_PROJECT` | Project slug to open by default when no `?project=` query parameter is supplied. |
@@ -127,9 +129,28 @@ Create `studio.config.local.json` in the Studio root (git-ignored) to persist lo
   "reframeUrl": "",
   "agentCallbackUrl": "",
   "agentCallbackToken": "",
+  "agentCallbackCommand": "",
+  "agentCallbackTimeoutMs": 25000,
   "recordingDefaultScope": "stage",
   "recordingAgentVariant": "optimized",
   "recordingOptimizeVideo": true,
   "recordingAutoCleanRawOnSettle": true
 }
 ```
+
+### Automatic routing for Global Feedback Ready
+
+Bind each project's default agent thread once with `node bin/studio.mjs set-thread --project <id> --thread <threadId>` (stored as top-level `t3ThreadId` in `projects/<id>/project.json`), and optionally pass `--thread <threadId>` on `import-bundle` or `push-reel` when an artifact belongs to a specialized thread.
+
+Target thread precedence (identical across Global Feedback Ready, Notify Agent, and Portfolio HQ):
+
+1. Explicit request `sourceThreadId` (Notify Agent), item `sourceThreadId`, then bundle/reel/text `sourceThreadId`
+2. Optional local `portfolio.json` entry `t3ThreadId` (if non-empty)
+3. Project manifest `projects/<id>/project.json` top-level `t3ThreadId`
+
+To push committed turns automatically instead of relying on manual pull (`feedback --ready --json`), configure either:
+
+- **`agentCallbackCommand` (recommended for local agent CLIs, zero extra daemon):** Studio spawns the command directly (`shell: false`) in its own process group (escalating `SIGTERM` to `SIGKILL` with a short bounded exit wait on timeout, honoring a clean exit `0` during the grace window) and writes one JSON payload to stdin per route. Common fields: `event`, `projectId`, `projectName`, `sourceThreadId`, `note`, `summary`, `urls`, `feedbackCommand`, `messageText`. `studio.feedback_ready` also includes `turnId`, `batchId`, `committedAt`, `routeKey`, `counts`, and `items`; `studio.review_submitted` also includes `mode`, `reviewId`, `targetId`, and `sentAt`. Exit `0` marks the route delivered; any non-zero exit keeps the route pending and surfaces stderr next to the Retry button.
+- **`agentCallbackUrl` (+ optional `agentCallbackToken`):** Studio sends the same JSON payload via `POST` with `Authorization: Bearer <token>` and refuses redirects (`agentCallbackUrl` takes precedence over `agentCallbackCommand`).
+
+

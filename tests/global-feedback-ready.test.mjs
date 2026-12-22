@@ -203,7 +203,7 @@ test("CLI watchers see no pending arrays before a turn, then stable IDs and hist
   function run(...args) {
     return spawnSync(process.execPath, ["bin/studio.mjs", ...args, "--project", "alpha", "--json"], {
       env: { ...process.env, STUDIO_DATA_DIR: f.projectsDir, STUDIO_LOCAL_CONFIG_PATH: path.join(f.projectsDir, "settings.json"),
-        STUDIO_AGENT_CALLBACK_URL: "" }, encoding: "utf8",
+        STUDIO_AGENT_CALLBACK_URL: "", STUDIO_AGENT_CALLBACK_COMMAND: "" }, encoding: "utf8",
     });
   }
   const cli = (...args) => {
@@ -397,4 +397,285 @@ test("corrupt turn history leaves state available and agent-only unread items st
   assert.equal((await f.commit()).committed, false);
   f.note("alpha", "Real feedback");
   assert.equal((await f.commit()).committed, true);
+});
+
+test("agentCallbackCommand delivers JSON via stdin, supports partial retry, timeout, EPIPE and blocks shell injection", async t => {
+  const f = fixture(t);
+  const logFile = path.join(f.projectsDir, "deliveries.jsonl");
+  const flagFile = path.join(f.projectsDir, "fail-once.flag");
+  const pwnFile = path.join(f.projectsDir, "should-not-exist");
+  const bridgeScript = path.join(f.projectsDir, "bridge script.mjs");
+  fs.writeFileSync(flagFile, "1");
+  fs.writeFileSync(bridgeScript, `
+import fs from "node:fs";
+const [logPath, flagPath, label] = process.argv.slice(2);
+let raw = "";
+for await (const chunk of process.stdin) raw += chunk;
+const payload = JSON.parse(raw);
+fs.appendFileSync(logPath, JSON.stringify({ label, payload }) + "\\n");
+if (payload.sourceThreadId === "video" && fs.existsSync(flagPath)) {
+  fs.unlinkSync(flagPath);
+  process.stderr.write("No active thread for video\\n");
+  process.exit(1);
+}
+`);
+  const quote = s => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  Object.assign(f.config, {
+    agentCallbackCommand: `${quote(process.execPath)} ${quote(bridgeScript)} ${quote(logFile)} ${quote(flagFile)} "arg with spaces"`,
+    agentCallbackTimeoutMs: 5000,
+  });
+  f.note("alpha", `Check ; touch ${pwnFile} $(echo pwn)`);
+  f.note("beta", "General");
+  upsertReel("beta", { id: "cut", sourceThreadId: "video", status: "approved_draft" }, f.projectsDir);
+  const { origin, get, post } = await studio(t, f);
+
+  const state = await get("state");
+  assert.equal(state.agentCallbackConfigured, true);
+  assert.equal(state.feedbackReady.webhookConfigured, true);
+  const prev = await get("feedback-ready/preview");
+  assert.equal(prev.preview.webhookConfigured, true);
+  assert.equal(prev.preview.callbackTransport, "command");
+
+  // Browser settings route must never allow setting agentCallbackCommand.
+  const badSet = await fetch(origin + "/api/system/settings", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ agentCallbackCommand: "echo pwn" }),
+  });
+  assert.equal(badSet.status, 400);
+
+  // First commit: alpha succeeds, beta fails on video route; beta default route succeeds once.
+  const first = await (await post({ note: `Note ; touch ${pwnFile}` })).json();
+  assert.equal(first.transport, "command");
+  assert.equal(first.committed, true);
+  assert.equal(first.ok, false);
+  assert.deepEqual(first.results.map(r => r.delivered), [true, false]);
+  assert.match(first.results[1].error, /No active thread for video/);
+  assert.equal(fs.existsSync(pwnFile), false);
+
+  // Retry delivers ONLY the failed video route (not alpha or beta's already-delivered default route).
+  const retry = await (await post({})).json();
+  assert.equal(retry.ok, true);
+  assert.equal(retry.state.feedbackReady.pendingProjects, 0);
+  const calls = fs.readFileSync(logFile, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(c => c.label === "arg with spaces"));
+  assert.equal(calls[3].payload.sourceThreadId, "video");
+  assert.equal(calls[3].payload.turnId, first.results[1].turnId);
+
+  // Single-item notify-agent uses agentCallbackCommand, falls back to project t3ThreadId, and blocks untrusted callbackUrl.
+  const badNotify = await fetch(origin + "/api/projects/beta/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "reels", targetId: "cut", callbackUrl: "https://untrusted.example/hook" }),
+  });
+  assert.equal(badNotify.status, 400);
+  upsertReel("beta", { id: "plain", status: "approved_draft" }, f.projectsDir);
+  const okNotify = await (await fetch(origin + "/api/projects/beta/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "reels", targetId: "plain" }),
+  })).json();
+  assert.equal(okNotify.ok, true);
+  assert.equal(okNotify.transport, "command");
+  assert.equal(okNotify.delivered, true);
+  assert.equal(okNotify.payload.sourceThreadId, "default-beta");
+
+  // Early-exit EPIPE resilience (child exits immediately without reading stdin).
+  const earlyExit = path.join(f.projectsDir, "early.mjs");
+  fs.writeFileSync(earlyExit, "process.exit(0);\n");
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(earlyExit)}`;
+  f.note("alpha", "Big payload " + "x".repeat(4000));
+  assert.equal((await f.commit({ projectIds: ["alpha"] })).ok, true);
+
+  // A command that completes cleanly (exit 0) during the SIGTERM->SIGKILL grace window counts as delivered (zero retry dupes).
+  const graceCountFile = path.join(f.projectsDir, "grace-count.txt");
+  const graceScript = path.join(f.projectsDir, "grace-ok.mjs");
+  fs.writeFileSync(graceScript, `
+import fs from "node:fs";
+process.on("SIGTERM", () => {
+  setTimeout(() => { fs.appendFileSync(${JSON.stringify(graceCountFile)}, "ok\\n"); process.exit(0); }, 120);
+});
+setTimeout(() => {}, 30000);
+`);
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(graceScript)}`;
+  f.config.agentCallbackTimeoutMs = 100;
+  f.note("alpha", "Grace completion check");
+  const graceRes = await f.commit({ projectIds: ["alpha"] });
+  assert.equal(graceRes.ok, true);
+  assert.equal(graceRes.committed, true);
+  assert.equal(fs.readFileSync(graceCountFile, "utf8").trim().split("\n").length, 1);
+  // Retrying right after is a no-op because the turn committed.
+  assert.equal((await f.commit({ projectIds: ["alpha"] })).committed, false);
+
+  // Timeout kills stalled command AND its SIGTERM-ignoring grandchild process group BEFORE rejecting.
+  const grandchildFlag = path.join(f.projectsDir, "grandchild-ran");
+  const parentScript = path.join(f.projectsDir, "parent-hang.mjs");
+  const childScript = path.join(f.projectsDir, "grandchild.mjs");
+  fs.writeFileSync(childScript, `
+import fs from "node:fs";
+process.on("SIGTERM", () => {});
+setTimeout(() => fs.writeFileSync(${JSON.stringify(grandchildFlag)}, "leaked"), 800);
+`);
+  fs.writeFileSync(parentScript, `
+import { spawn } from "node:child_process";
+process.on("SIGTERM", () => {});
+spawn(process.execPath, [${JSON.stringify(childScript)}], { stdio: "inherit" });
+setTimeout(() => {}, 30000);
+`);
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(parentScript)}`;
+  f.config.agentCallbackTimeoutMs = 150;
+  f.note("alpha", "Timeout check");
+  const timedOut = await f.commit({ projectIds: ["alpha"] });
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.results[0].error, /timed out/i);
+  await new Promise(r => setTimeout(r, 950));
+  assert.equal(fs.existsSync(grandchildFlag), false);
+
+  // Retry preserves original batchId AND rebuilds messageText with original note (not retry note).
+  const retryLog = path.join(f.projectsDir, "retry-note.jsonl");
+  const retryScript = path.join(f.projectsDir, "retry-capture.mjs");
+  fs.writeFileSync(retryScript, `
+import fs from "node:fs";
+let raw = "";
+for await (const c of process.stdin) raw += c;
+fs.appendFileSync(${JSON.stringify(retryLog)}, raw.trim() + "\\n");
+`);
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(retryScript)}`;
+  f.config.agentCallbackTimeoutMs = 5000;
+  const retriedNote = await f.commit({ projectIds: ["alpha"], note: "NEW_RETRY_NOTE_SHOULD_NOT_LEAK" });
+  assert.equal(retriedNote.ok, true);
+  assert.equal(retriedNote.batchId, timedOut.batchId);
+  const retryPayload = JSON.parse(fs.readFileSync(retryLog, "utf8").trim());
+  assert.equal(retryPayload.batchId, timedOut.batchId);
+  assert.equal(retryPayload.note, "");
+  assert.doesNotMatch(retryPayload.messageText, /NEW_RETRY_NOTE_SHOULD_NOT_LEAK/);
+
+  // Notify Agent and Feedback Ready resolve identical threads: item > bundle > portfolio.json (non-empty) > project.json.
+  upsertReel("alpha", { id: "port-reel", status: "approved_draft" }, f.projectsDir);
+  const alphaNotify = await (await fetch(origin + "/api/projects/alpha/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "reels", targetId: "port-reel" }),
+  })).json();
+  assert.equal(alphaNotify.ok, true);
+  assert.equal(alphaNotify.payload.sourceThreadId, "review");
+
+  // Design bundle_item sourceThreadId wins over bundle sourceThreadId; whitespace-only item sourceThreadId falls back to bundle identically.
+  const bundleDir = path.join(f.projectsDir, "beta", "bundles", "b-threads");
+  fs.mkdirSync(bundleDir, { recursive: true });
+  fs.writeFileSync(path.join(bundleDir, "review-bundle.json"), JSON.stringify({
+    sourceThreadId: "bundle-thread", items: [
+      { id: "item-1", sourceThreadId: "detail-thread" },
+      { id: "item-2", sourceThreadId: "   " },
+    ],
+  }));
+  fs.writeFileSync(path.join(bundleDir, "decisions.json"), JSON.stringify({
+    decisions: { "item-2": { status: "approved" } },
+  }));
+  const itemNotify = await (await fetch(origin + "/api/projects/beta/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "design", reviewId: "b-threads", targetId: "item-1" }),
+  })).json();
+  assert.equal(itemNotify.ok, true);
+  assert.equal(itemNotify.payload.sourceThreadId, "detail-thread");
+  const wsItemNotify = await (await fetch(origin + "/api/projects/beta/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "design", reviewId: "b-threads", targetId: "item-2" }),
+  })).json();
+  assert.equal(wsItemNotify.payload.sourceThreadId, "bundle-thread");
+  const betaPreview = f.preview().pendingProjects.find(p => p.projectId === "beta");
+  assert.ok(betaPreview.routes.some(r => r.sourceThreadId === "bundle-thread" && r.items.some(i => i.targetId === "item-2")));
+
+  // Whitespace-only portfolio override is ignored identically by Feedback Ready and Notify Agent.
+  fs.writeFileSync(f.config.portfolioPath, JSON.stringify({ companies: [{ id: "alpha", t3ThreadId: "   " }] }));
+  const wsNotify = await (await fetch(origin + "/api/projects/alpha/notify-agent", {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "reels", targetId: "port-reel" }),
+  })).json();
+  assert.equal(wsNotify.payload.sourceThreadId, "default-alpha");
+  assert.equal(f.preview().pendingProjects.find(p => p.projectId === "alpha")?.routes[0].sourceThreadId, "default-alpha");
+
+  // Retrying two projects from two distinct failed batches does not return a phantom 3rd batchId.
+  const alwaysFail = path.join(f.projectsDir, "always-fail.mjs");
+  fs.writeFileSync(alwaysFail, "process.exit(1);\n");
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(alwaysFail)}`;
+  f.note("alpha", "Fail A");
+  const failA = await f.commit({ projectIds: ["alpha"] });
+  f.note("beta", "Fail B");
+  const failB = await f.commit({ projectIds: ["beta"] });
+  assert.notEqual(failA.batchId, failB.batchId);
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(retryScript)}`;
+  const multiRetry = await f.commit();
+  assert.equal(multiRetry.ok, true);
+  assert.equal(multiRetry.batchId, null);
+  assert.deepEqual(multiRetry.results.map(r => r.batchId).sort(), [failA.batchId, failB.batchId].sort());
+
+  // Unclosed quote fails cleanly without crashing.
+  f.config.agentCallbackCommand = '"unclosed';
+  f.note("alpha", "Invalid cmd");
+  const badCmd = await f.commit({ projectIds: ["alpha"] });
+  assert.equal(badCmd.ok, false);
+  assert.match(badCmd.results[0].error, /unclosed quote/i);
+  assert.equal((await fetch(origin + "/api/health")).status, 200);
+});
+
+test("CLI init-project --thread and set-thread manage project default thread safely", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-thread-cli-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { ...process.env, STUDIO_DATA_DIR: root, STUDIO_LOCAL_CONFIG_PATH: path.join(root, "settings.json") };
+  const run = (...args) => spawnSync(process.execPath, ["bin/studio.mjs", ...args], { env, encoding: "utf8" });
+
+  const init = run("init-project", "--id", "demo", "--name", "Demo", "--thread", "thread-root-1", "--thread-url", "https://example.test/t/1");
+  assert.equal(init.status, 0, init.stderr);
+  assert.equal(JSON.parse(init.stdout).t3ThreadId, "thread-root-1");
+  const manifest = () => JSON.parse(fs.readFileSync(path.join(root, "demo", "project.json"), "utf8"));
+  assert.equal(manifest().t3ThreadId, "thread-root-1");
+  assert.equal(manifest().t3ThreadUrl, "https://example.test/t/1");
+
+  // Switching thread ID without --thread-url drops stale t3ThreadUrl.
+  const updated = run("set-thread", "--project", "demo", "--thread", "thread-root-2", "--json");
+  assert.equal(updated.status, 0, updated.stderr);
+  assert.equal(JSON.parse(updated.stdout).t3ThreadId, "thread-root-2");
+  assert.equal(manifest().t3ThreadId, "thread-root-2");
+  assert.equal("t3ThreadUrl" in manifest(), false);
+
+  // Reject conflicting flags, empty/whitespace thread without --clear, invalid leading-dash IDs, and non-http URLs.
+  assert.notEqual(run("set-thread", "--project", "demo", "--clear", "--thread", "x").status, 0);
+  assert.notEqual(run("set-thread", "--project", "demo", "--thread", "   ").status, 0);
+  assert.notEqual(run("set-thread", "--project", "demo", "--thread", "--flag-injection").status, 0);
+  assert.notEqual(run("set-thread", "--project", "demo", "--thread", "has space").status, 0);
+  assert.notEqual(run("set-thread", "--project", "demo", "--thread-url", "javascript:alert(1)").status, 0);
+  assert.equal(manifest().t3ThreadId, "thread-root-2");
+
+  const cleared = run("set-thread", "--project", "demo", "--clear", "--json");
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal(JSON.parse(cleared.stdout).t3ThreadId, null);
+  assert.equal("t3ThreadId" in manifest(), false);
+  assert.equal("t3ThreadUrl" in manifest(), false);
+});
+
+test("Chromium surfaces command delivery errors next to the retry button", async t => {
+  const f = fixture(t);
+  const failScript = path.join(f.projectsDir, "fail.mjs");
+  fs.writeFileSync(failScript, 'process.stderr.write("No target thread configured\\n"); process.exit(1);\n');
+  const quote = s => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  f.config.agentCallbackCommand = `${quote(process.execPath)} ${quote(failScript)}`;
+  f.note("alpha", "Check error display");
+  const { origin } = await studio(t, f);
+  const { chromium } = createRequire(import.meta.url)(process.env.LESTRA_PLAYWRIGHT_PATH || "playwright");
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  await page.goto(origin + "/?lang=en&mode=guide");
+  await page.waitForSelector("#btnGlobalFeedbackReady");
+  await page.click("#btnGlobalFeedbackReady");
+  assert.equal(await page.innerText("#frCommit"), "Send to 1 agent");
+  await page.click("#frCommit");
+  await page.waitForSelector(".fr-error");
+  assert.match(await page.innerText(".fr-error"), /No target thread configured/);
 });

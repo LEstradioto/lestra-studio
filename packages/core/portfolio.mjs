@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildStudioUrls, readJsonSafe } from "./storage.mjs";
+import { isAgentCallbackConfigured } from "./config.mjs";
 
 function inboxWork(project = {}) {
   const counts = {
@@ -88,14 +89,29 @@ function derivedReviewUrl(base, repoPath) {
   }
 }
 
+function trimNonEmpty(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function resolveThreadPair(entry, source) {
+  const portfolioThreadId = trimNonEmpty(entry?.t3ThreadId);
+  const projectThreadId = trimNonEmpty(source?.t3ThreadId);
+  const portfolioThreadUrl = trimNonEmpty(entry?.t3ThreadUrl);
+  const projectThreadUrl = trimNonEmpty(source?.t3ThreadUrl);
+  return {
+    threadId: portfolioThreadId || projectThreadId || null,
+    threadUrl: portfolioThreadUrl || projectThreadUrl || null,
+    portfolioOverride: Boolean(portfolioThreadId),
+  };
+}
+
 function mergeCompany(id, card, entry, config) {
   const repoPath = card?.repoPath || (typeof entry.repoPath === "string" && entry.repoPath) || null;
   let repoExists = card?.repoExists || false;
   if (repoPath && !card?.repoPath) {
     try { repoExists = fs.statSync(repoPath).isDirectory(); } catch {}
   }
-  const t3ThreadId = entry.t3ThreadId || card?.t3ThreadId || null;
-  const t3ThreadUrl = entry.t3ThreadUrl || card?.t3ThreadUrl || null;
+  const { threadId: t3ThreadId, threadUrl: t3ThreadUrl } = resolveThreadPair(entry, card);
   return {
     id, name: entry.name || card?.name || id, tagline: entry.tagline || card?.tagline || "",
     accent: entry.primaryColor || card?.accent || "#c66b3d", repoPath, repoExists,
@@ -104,17 +120,27 @@ function mergeCompany(id, card, entry, config) {
     prodHealthUrl: entry.prodHealthUrl || card?.prodHealthUrl || null,
     pullsReviewUrl: entry.pullsReviewUrl || card?.pullsReviewUrl || derivedReviewUrl(config.pullsReviewBaseUrl, repoPath),
     t3ThreadId, t3ThreadUrl,
-    t3Connect: { configured: Boolean(config.agentCallbackUrl || t3ThreadId), threadId: t3ThreadId, threadUrl: t3ThreadUrl },
+    t3Connect: { configured: Boolean(isAgentCallbackConfigured(config) || t3ThreadId), threadId: t3ThreadId, threadUrl: t3ThreadUrl },
     unreadCount: card?.unreadCount ?? 0,
     counts: card?.counts || inboxWork().counts, nextDeepLink: card?.nextDeepLink || null,
   };
 }
 
-export function buildPortfolio(cards, config) {
+function loadPortfolioRegistry(config = {}) {
   const registryPath = config.portfolioPath || path.join(os.homedir(), ".config", "lestra-studio", "portfolio.json");
   const entries = readJsonSafe(registryPath, null)?.companies;
-  const registry = new Map((Array.isArray(entries) ? entries : [])
+  return new Map((Array.isArray(entries) ? entries : [])
     .filter(e => typeof e?.id === "string" && e.id.trim()).map(e => [e.id, e]));
+}
+
+export function resolveProjectThread(project, config = {}) {
+  const id = typeof project === "string" ? project : project?.id;
+  const entry = id ? loadPortfolioRegistry(config).get(id) : null;
+  return resolveThreadPair(entry, typeof project === "object" ? project : null);
+}
+
+export function buildPortfolio(cards, config) {
+  const registry = loadPortfolioRegistry(config);
   const studio = new Map(cards.map(card => [card.id, card]));
   const companies = Array.from(new Set([...studio.keys(), ...registry.keys()]), id =>
     mergeCompany(id, studio.get(id), registry.get(id) || {}, config));
@@ -131,7 +157,7 @@ export function buildPortfolio(cards, config) {
     totals: { unread: companies.reduce((sum, company) => sum + company.unreadCount, 0) },
     connectivity: {
       localUrl: urls.local, publicUrl: urls.public || null, tailnetActive,
-      t3ConnectConfigured: Boolean(config.agentCallbackUrl) || companies.some(c => c.t3Connect.configured),
+      t3ConnectConfigured: isAgentCallbackConfigured(config) || companies.some(c => c.t3Connect.configured),
       pullsReviewConfigured: Boolean(config.pullsReviewBaseUrl) || companies.some(c => c.pullsReviewUrl),
     },
   };

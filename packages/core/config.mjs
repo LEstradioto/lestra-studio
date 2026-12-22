@@ -62,6 +62,8 @@ export function loadStudioConfig(localCfgPath = localConfigPath()) {
     language: "en",
     agentCallbackUrl: "",
     agentCallbackToken: "",
+    agentCallbackCommand: "",
+    agentCallbackTimeoutMs: 25000,
     reframeUrl: "",
     reframeCommand: "",
     reframeTimeoutMs: 25000,
@@ -76,8 +78,12 @@ export function loadStudioConfig(localCfgPath = localConfigPath()) {
   const merged = { ...defaults, ...normalizeConfig(local || {}) };
   if (process.env.STUDIO_BASE_PATH !== undefined) merged.basePath = process.env.STUDIO_BASE_PATH;
   if (process.env.STUDIO_PUBLIC_URL !== undefined) merged.publicUrl = process.env.STUDIO_PUBLIC_URL;
-  merged.agentCallbackUrl = process.env.STUDIO_AGENT_CALLBACK_URL ?? process.env.STUDIO_T3_CALLBACK_URL ?? merged.agentCallbackUrl;
-  merged.agentCallbackToken = process.env.STUDIO_AGENT_CALLBACK_TOKEN ?? process.env.STUDIO_T3_CALLBACK_TOKEN ?? merged.agentCallbackToken;
+  merged.agentCallbackUrl = String(process.env.STUDIO_AGENT_CALLBACK_URL ?? process.env.STUDIO_T3_CALLBACK_URL ?? merged.agentCallbackUrl ?? "").trim();
+  merged.agentCallbackToken = String(process.env.STUDIO_AGENT_CALLBACK_TOKEN ?? process.env.STUDIO_T3_CALLBACK_TOKEN ?? merged.agentCallbackToken ?? "").trim();
+  merged.agentCallbackCommand = String(process.env.STUDIO_AGENT_CALLBACK_COMMAND ?? process.env.STUDIO_T3_CALLBACK_COMMAND ?? merged.agentCallbackCommand ?? "").trim();
+  if (process.env.STUDIO_AGENT_CALLBACK_TIMEOUT_MS !== undefined) {
+    merged.agentCallbackTimeoutMs = clampCallbackTimeoutMs(process.env.STUDIO_AGENT_CALLBACK_TIMEOUT_MS);
+  }
   if (process.env.STUDIO_REFRAME_URL !== undefined) merged.reframeUrl = process.env.STUDIO_REFRAME_URL;
   if (process.env.STUDIO_REFRAME_COMMAND !== undefined) merged.reframeCommand = process.env.STUDIO_REFRAME_COMMAND;
   if (process.env.STUDIO_REFRAME_TIMEOUT_MS !== undefined) merged.reframeTimeoutMs = Number(process.env.STUDIO_REFRAME_TIMEOUT_MS) || 25000;
@@ -87,11 +93,29 @@ export function loadStudioConfig(localCfgPath = localConfigPath()) {
   return merged;
 }
 
-export function normalizeConfig({ t3CallbackUrl, t3CallbackToken, ...config }) {
+export function clampCallbackTimeoutMs(value, fallback = 25000) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(120000, Math.max(50, Math.round(n)));
+}
+
+export function agentCallbackTransport(config) {
+  if (String(config?.agentCallbackUrl || "").trim()) return "webhook";
+  if (String(config?.agentCallbackCommand || "").trim()) return "command";
+  return "pull";
+}
+
+export function isAgentCallbackConfigured(config) {
+  return agentCallbackTransport(config) !== "pull";
+}
+
+export function normalizeConfig({ t3CallbackUrl, t3CallbackToken, t3CallbackCommand, ...config }) {
   return {
     ...config,
     language: config.language === "pt-BR" ? "pt-BR" : "en",
     agentCallbackUrl: String(config.agentCallbackUrl ?? t3CallbackUrl ?? "").trim(),
     agentCallbackToken: String(config.agentCallbackToken ?? t3CallbackToken ?? "").trim(),
+    agentCallbackCommand: String(config.agentCallbackCommand ?? t3CallbackCommand ?? "").trim(),
+    agentCallbackTimeoutMs: clampCallbackTimeoutMs(config.agentCallbackTimeoutMs),
   };
 }

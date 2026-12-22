@@ -34,6 +34,7 @@ function cardHtml(project, index, result) {
   const badge = !result ? "" : result.error
     ? `<button class="fr-retry" data-retry="${index}">${t("frRetry")}</button>`
     : `<span class="fr-saved">${ic("check")}${t(result.delivered ? "frSent" : "frSaved")}</span>`;
+  const errorHtml = result?.error ? `<div class="fr-error" role="alert">${esc(result.error)}</div>` : "";
   return `<article class="fr-card">
     <div class="fr-row">
       <label>${result ? "" : `<input type="checkbox" checked value="${index}">`}
@@ -41,7 +42,7 @@ function cardHtml(project, index, result) {
       </label>
       ${badge}<button class="fr-copy" data-copy="${index}">${ic("copy")}${t("copy")}</button>
     </div>
-    <div class="fr-summary">${summary(project.counts)}</div>
+    <div class="fr-summary">${summary(project.counts)}</div>${errorHtml}
     ${project.routes.map((route, j) => {
       const label = route.sourceThreadId || t("frPull");
       return `<div class="fr-route"><details>

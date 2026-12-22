@@ -14,7 +14,7 @@ import { buildPortfolio, inboxSummary, projectCard } from "../core/portfolio.mjs
 import { readUpdateChannel } from "../core/updater.mjs";
 import { loadFeedbackQueue, projectFeedback, readFeedbackTurns } from "../core/feedback-turns.mjs";
 import { feedbackRevision } from "../core/feedback.mjs";
-import { localConfigPath } from "../core/config.mjs";
+import { localConfigPath, isAgentCallbackConfigured } from "../core/config.mjs";
 import { loadCanvasLayout } from "../core/canvas-layout.mjs";
 import { STATIC_ASSETS, WEB_DIR, WEB_INDEX, acceptsGzip, sendJson, sendPreEncodedJson } from "./http.mjs";
 import { compactBundleForTransport } from "./state-transport.mjs";
@@ -375,7 +375,7 @@ export function createState({ projectsDir, config, reframeProvider, updater, set
     const allRecordings = projects.flatMap(p => p.recordings);
     const hq = refreshPortfolio(projects);
     const feedbackReady = { pendingProjects: 0, pendingRoutes: 0, pendingItems: 0,
-      webhookConfigured: Boolean(config.agentCallbackUrl), lastCommittedAt: null, projects: [] };
+      webhookConfigured: isAgentCallbackConfigured(config), lastCommittedAt: null, projects: [] };
     for (const project of projects) {
       project.feedbackRevision = feedbackRevision(project.id, projectsDir, project, allRecordings, { readOnly });
       const history = readFeedbackTurns(project.id, projectsDir);
@@ -398,7 +398,7 @@ export function createState({ projectsDir, config, reframeProvider, updater, set
       serverTs: new Date().toISOString(),
       hq,
       language: language(),
-      agentCallbackConfigured: Boolean(config.agentCallbackUrl),
+      agentCallbackConfigured: isAgentCallbackConfigured(config),
       recordingSettings: currentRecordingSettings(),
       updateChannel: config.disableUpdates ? "stable" : readUpdateChannel(updateOptions),
       defaultProject: config.defaultProject || projects[0]?.id || null,

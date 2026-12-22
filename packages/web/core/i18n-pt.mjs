@@ -374,7 +374,7 @@ export const pt = {
   longPageColumns: "Colunas de página longa",
   makeItAPermanentRule: "Virar regra permanente",
   makeItARule: "Virar regra",
-  manualAgentNotification: "Resumo copiado para colar no T3 (configure agentCallbackUrl para envio automático)",
+  manualAgentNotification: "Resumo copiado (configure agentCallbackCommand ou agentCallbackUrl para envio automático)",
   mapDifference: "Mapa/Diferença ·",
   markAMomentInTheRecording: "Marcar momento na gravação",
   markAsRead: "Marcar lido",

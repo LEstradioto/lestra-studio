@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
-import { STUDIO_ROOT, assertSafeSegment, buildStudioUrls, ensureDir, resolveInside } from "../packages/core/storage.mjs";
-import { createProject, listProjects, loadProject, projectDataDir, updateProjectStyleGuides } from "../packages/core/projects.mjs";
+import { STUDIO_ROOT, assertSafeSegment, buildStudioUrls, ensureDir, loadStudioConfig, resolveInside } from "../packages/core/storage.mjs";
+import { createProject, listProjects, loadProject, projectDataDir, updateProjectStyleGuides, updateProjectThread } from "../packages/core/projects.mjs";
+import { resolveProjectThread } from "../packages/core/portfolio.mjs";
 import { copyRenderVideo, listReels, resolveRenderFile, safeRenderRel, upsertReel, withReelRenderNote } from "../packages/core/reels.mjs";
 import {
   archiveBundle,
@@ -124,14 +125,53 @@ try {
       console.log(`${p.id} (${p.name}) · reels=${reels.length} · bundles=${bundles.length} · open_notes=${openAnn.length}`);
     }
   } else if (cmd === "init-project") {
+    if (flags.thread === true || flags["thread-url"] === true) {
+      throw new Error('Usage: lestra-studio init-project --id <slug> --name "<name>" --repo <path> [--thread <threadId>] [--thread-url <url>]');
+    }
     const proj = createProject({
       id: flags.id,
       name: flags.name || pos[1],
       tagline: flags.tagline || "",
       repoPath: flags.repo || "",
       primaryColor: flags.color || "",
+      t3ThreadId: typeof flags.thread === "string" ? flags.thread : "",
+      t3ThreadUrl: typeof flags["thread-url"] === "string" ? flags["thread-url"] : "",
     });
-    console.log(JSON.stringify({ ok: true, id: proj.id, dir: proj.dir, urls: buildStudioUrls({ project: proj.id, mode: "guide" }) }, null, 2));
+    console.log(JSON.stringify({ ok: true, id: proj.id, dir: proj.dir, t3ThreadId: proj.t3ThreadId || null, urls: buildStudioUrls({ project: proj.id, mode: "guide" }) }, null, 2));
+  } else if (cmd === "set-thread") {
+    const projectId = flags.project || pos[1];
+    const clearing = flags.clear === true;
+    const threadVal = flags.thread;
+    const urlVal = flags["thread-url"];
+    if (!projectId || projectId === true || threadVal === true || urlVal === true ||
+        (clearing && (threadVal !== undefined || urlVal !== undefined)) ||
+        (!clearing && typeof threadVal !== "string" && typeof urlVal !== "string")) {
+      throw new Error("Usage: lestra-studio set-thread --project <id> (--thread <threadId> [--thread-url <url>] | --thread-url <url> | --clear) [--json]");
+    }
+    if (!clearing && threadVal !== undefined && !String(threadVal).trim()) {
+      throw new Error("Flag --thread cannot be empty (use --clear to remove the default thread).");
+    }
+    if (!clearing && urlVal !== undefined && !String(urlVal).trim()) {
+      throw new Error("Flag --thread-url cannot be empty (use --clear to remove thread settings).");
+    }
+    const patch = clearing
+      ? { t3ThreadId: "", t3ThreadUrl: "" }
+      : {
+          ...(threadVal !== undefined ? { t3ThreadId: String(threadVal) } : {}),
+          ...(urlVal !== undefined ? { t3ThreadUrl: String(urlVal) } : {}),
+        };
+    const proj = updateProjectThread(projectId, patch);
+    const effective = resolveProjectThread(proj, loadStudioConfig());
+    if (flags.json) {
+      console.log(JSON.stringify({
+        ok: true, projectId: proj.id,
+        t3ThreadId: proj.t3ThreadId || null, t3ThreadUrl: proj.t3ThreadUrl || null,
+        effectiveThreadId: effective.threadId, portfolioOverride: effective.portfolioOverride,
+      }, null, 2));
+    } else {
+      const overrideNote = effective.portfolioOverride ? ` (overridden by portfolio.json -> ${effective.threadId})` : "";
+      console.log(`${proj.id} · t3ThreadId=${proj.t3ThreadId || "(none)"}${proj.t3ThreadUrl ? ` · t3ThreadUrl=${proj.t3ThreadUrl}` : ""}${overrideNote}`);
+    }
   } else if (cmd === "import-bundle") {
     submitBundle();
   } else if (cmd === "e2e") {
@@ -597,7 +637,8 @@ try {
     if (cmd !== "help") throw new Error(`Unknown command: ${cmd}. Run lestra-studio help for available commands.`);
     console.log(`lestra-studio CLI (from a checkout: node bin/studio.mjs <command>):
   lestra-studio list
-  lestra-studio init-project --id <slug> --name "<name>" --repo <path>
+  lestra-studio init-project --id <slug> --name "<name>" --repo <path> [--thread <threadId>] [--thread-url <url>]
+  lestra-studio set-thread --project <id> (--thread <threadId> | --clear) [--thread-url <url>] [--json]
   lestra-studio import-bundle --project <id> --dir <bundle-dir> [--kind <design|regression|arena>] [--id <bundleId>] [--thread <id>] [--callback <url>] [--note "<what changed>"] [--assessment "<summary>"] [--assessment-file <json>]
   ${journeyUsage}
   ${videoDiffUsage}

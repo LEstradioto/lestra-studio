@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { PROJECTS_DIR, buildStudioUrls, readJsonSafe, withProjectFileLock, writeJsonAtomic } from "./storage.mjs";
+import { agentCallbackTransport, isAgentCallbackConfigured } from "./config.mjs";
 import { projectDir, listProjects } from "./projects.mjs";
 import { listAnnotations, resolveAnnotationFrameFile } from "./annotations.mjs";
 import { listBundles } from "./bundles.mjs";
@@ -38,6 +39,15 @@ function summarize(counts) {
     counts[key] + " " + label + (counts[key] > 1 && key !== "design" ? "s" : "")).join(" · ") || "Feedback updated";
 }
 
+function formatRouteMessage(name, route, note) {
+  return ["[Lestra Studio] " + name + " · " + route.summary, route.sourceThreadId, note,
+    route.urls?.local, route.urls?.public, route.feedbackCommand].filter(Boolean).join("\n");
+}
+
+function routeWithMessage(name, route, note) {
+  return { ...route, messageText: formatRouteMessage(name, route, note) };
+}
+
 function link(id, item, config) {
   const { targetType, targetId, bundleId, reelVersion, timeSec } = item;
   const target = targetType === "reel" ? { mode: "reels", reel: targetId, drawer: true }
@@ -55,6 +65,10 @@ function link(id, item, config) {
   return urls;
 }
 
+function trimThread(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
 function collect(p, recordings, add) {
   const reels = new Map(p.reels.map(r => [r.id, r]));
   const texts = new Map(p.texts.map(t => [t.id, t]));
@@ -69,7 +83,7 @@ function collect(p, recordings, add) {
       const batch = batches.get(i.id);
       if (i.decision === "pending" && !i.comment && !batch &&
           !i.arena?.favorite && !i.arena?.noneChosen && !i.arena?.eliminated?.length) continue;
-      add("design", i.sourceThreadId || b.sourceThreadId, {
+      add("design", trimThread(i.sourceThreadId) || trimThread(b.sourceThreadId), {
         targetType: "bundle_item", bundleId: b.id, id: i.id, targetId: i.id, title: i.title || b.title,
         decision: i.decision, comment: i.comment, round: i.round, pairHash: i.pairHash, decisionHash: i.decisionHash,
         staleDecision: i.staleDecision, unread: i.unread, variant: i.selectedVariant, arena: i.arena, batch,
@@ -102,7 +116,7 @@ function collect(p, recordings, add) {
       const candidates = bundleId ? [] : p.bundles.filter(b => b.items.some(i => i.id === a.targetId));
       const bundle = bundleId ? bundles.get(bundleId) : candidates.length === 1 ? candidates[0] : null;
       bundleId = bundle?.id || bundleId;
-      source = bundle?.items.find(i => i.id === a.targetId)?.sourceThreadId || bundle?.sourceThreadId;
+      source = trimThread(bundle?.items.find(i => i.id === a.targetId)?.sourceThreadId) || trimThread(bundle?.sourceThreadId);
     } else if (a.targetType !== "project") continue;
     add("notes", source, { id: a.id, targetType: a.targetType, targetId: a.targetId, bundleId, round, source: a.source,
       text: a.text, pin: a.pin, quote: a.quote, timeSec: a.timeSec, timecodeFps: a.timecodeFps, author: a.author,
@@ -156,9 +170,7 @@ export function projectFeedback(p, company, allRecordings, history, { projectsDi
   const routes = [...groups.values()].map(route => {
     const urls = route.items[0]?.urls || link(p.id, {}, config);
     const summary = summarize(route.counts);
-    const messageText = ["[Lestra Studio] " + name + " · " + summary, route.sourceThreadId, note,
-      urls.local, urls.public, feedbackCommand].filter(Boolean).join("\n");
-    return { ...route, summary, urls, feedbackCommand, messageText };
+    return routeWithMessage(name, { ...route, summary, urls, feedbackCommand }, note);
   });
   return { ...summary, counts, summary: summarize(counts), routes, lastCommittedAt, lastTurnId,
     messageText: routes.map(r => r.messageText).join("\n\n") };
@@ -180,7 +192,8 @@ export function buildGlobalFeedbackPreview(projectsDir = PROJECTS_DIR, config = 
   });
   const pendingProjects = selected.filter(p => p.routeCount);
   return {
-    pendingProjects, webhookConfigured: Boolean(config.agentCallbackUrl),
+    pendingProjects, webhookConfigured: isAgentCallbackConfigured(config),
+    callbackTransport: agentCallbackTransport(config),
     pendingRoutes: pendingProjects.reduce((n, p) => n + p.routeCount, 0),
     pendingItems: pendingProjects.reduce((n, p) => n + p.pendingItems, 0),
     lastCommittedAt: selected.map(p => p.lastCommittedAt).filter(Boolean).sort().at(-1) || null,
@@ -205,7 +218,13 @@ export function commitProjectTurn(turn, root, sendRoute) {
     const last = history.turns.at(-1);
     const retry = last?.feedbackRevision === feedbackRevision;
     if (retry) {
+      const incomingNote = turn.note;
       for (const key of ["turnId", "batchId", "committedAt", "note"]) turn[key] = last[key];
+      if (turn.note !== incomingNote) {
+        const name = turn.projectName || projectId;
+        turn.routes = turn.routes.map(route => routeWithMessage(name, route, turn.note));
+        turn.messageText = turn.routes.map(r => r.messageText).join("\n\n");
+      }
     }
     const { turnId, committedAt } = turn;
     const record = compactTurn(turn);
@@ -222,7 +241,7 @@ export function commitProjectTurn(turn, root, sendRoute) {
     const results = await Promise.allSettled(record.routes.map(async (route, index) => {
       if (route.deliveredAt) return;
       try {
-        await sendRoute(routes[index]);
+        await sendRoute(turn.routes[index]);
         route.status = "delivered";
         route.deliveredAt = new Date().toISOString();
       } catch (error) {
@@ -235,7 +254,7 @@ export function commitProjectTurn(turn, root, sendRoute) {
     const failure = results.find(result => result.status === "rejected");
     if (failure) throw failure.reason;
     const rounds = new Map();
-    for (const { items } of routes) for (const item of items) {
+    for (const { items } of turn.routes) for (const item of items) {
       if (item.targetType === "reel" && item.round) rounds.set(item.targetId, item.round);
     }
     stampFeedbackRounds(projectId, rounds, committedAt, root);

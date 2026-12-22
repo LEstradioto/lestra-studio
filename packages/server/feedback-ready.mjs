@@ -1,6 +1,7 @@
+import { agentCallbackTransport } from "../core/config.mjs";
 import { buildGlobalFeedbackPreview, commitProjectTurn } from "../core/feedback-turns.mjs";
 import { PROJECTS_DIR, loadStudioConfig, newId } from "../core/storage.mjs";
-import { callbackTarget, deliver } from "./notify.mjs";
+import { callbackTarget, deliver, deliverCommand } from "./notify.mjs";
 
 export { buildGlobalFeedbackPreview };
 
@@ -20,7 +21,7 @@ export async function commitGlobalFeedbackTurn(input, { projectsDir = PROJECTS_D
 
   const batchId = newId("batch");
   const committedAt = new Date().toISOString();
-  const transport = config.agentCallbackUrl ? "webhook" : "pull";
+  const transport = agentCallbackTransport(config);
   const results = [];
   for (const project of preview.pendingProjects) {
     const { projectId, name: projectName, currentRevision: feedbackRevision, routes, messageText, counts, summary } = project;
@@ -30,16 +31,25 @@ export async function commitGlobalFeedbackTurn(input, { projectsDir = PROJECTS_D
     try {
       const committed = await commitProjectTurn(turn, projectsDir, async route => {
         if (transport === "pull") return;
-        const { turnId, batchId, committedAt, note } = turn;
-        await deliver(callbackTarget(config, []), config.agentCallbackToken, {
-          event: "studio.feedback_ready", turnId, batchId, committedAt, note, ...route,
-        });
+        const payload = {
+          event: "studio.feedback_ready", turnId: turn.turnId, batchId: turn.batchId,
+          committedAt: turn.committedAt, note: turn.note, ...route,
+        };
+        if (transport === "webhook") {
+          await deliver(callbackTarget(config, []), config.agentCallbackToken, payload);
+        } else {
+          await deliverCommand(config.agentCallbackCommand, payload, config.agentCallbackTimeoutMs);
+        }
       });
-      if (committed) results.push({ ...turn, committed, delivered: transport === "webhook" });
+      if (committed) results.push({ ...turn, committed, delivered: transport !== "pull" });
     } catch (err) {
       results.push({ ...turn, committed: false, delivered: false, error: err.message });
     }
   }
-  return { ok: results.every(r => !r.error), committed: results.some(r => r.committed), batchId,
-    transport, results, preview, messageText: preview.messageText };
+  const batchIds = [...new Set(results.map(r => r.batchId).filter(Boolean))];
+  const effectiveBatchId = batchIds.length === 1 ? batchIds[0]
+    : results.some(r => r.batchId === batchId) ? batchId : null;
+  const effectiveMessageText = results.length ? results.map(r => r.messageText).filter(Boolean).join("\n\n") : preview.messageText;
+  return { ok: results.every(r => !r.error), committed: results.some(r => r.committed), batchId: effectiveBatchId,
+    transport, results, preview, messageText: effectiveMessageText };
 }
